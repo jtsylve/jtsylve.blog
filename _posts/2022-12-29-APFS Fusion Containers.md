@@ -2,7 +2,7 @@
 layout: post
 title: Fusion Containers
 series: "APFS Internals"
-series_part: 26
+series_part: 12
 categories: [file-systems, apfs]
 tags: [apfs, fusion, containers]
 last_modified_at: 2026-06-15

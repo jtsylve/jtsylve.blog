@@ -2,7 +2,7 @@
 layout: post
 title: Sealed Volumes
 series: "APFS Internals"
-series_part: 19
+series_part: 21
 categories: [file-systems, apfs]
 tags: [apfs, sealed-volumes, integrity]
 last_modified_at: 2026-12-22

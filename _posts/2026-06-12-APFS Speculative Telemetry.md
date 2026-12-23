@@ -2,7 +2,7 @@
 layout: post
 title: Speculative Telemetry
 series: "APFS Internals"
-series_part: 27
+series_part: 29
 categories: [file-systems, apfs]
 tags: [apfs, telemetry, cloud]
 last_modified_at: 2026-12-22
@@ -18,7 +18,7 @@ In macOS 26, tracking is off unless it is enabled with the `apfs_spec_telemetry`
 
 ## Inode Flag
 
-One flag in `j_inode_val_t.internal_flags` marks participation:
+One flag in the `internal_flags` of the [inode record](/post/2022/12/16/APFS-Inode-and-Directory-Records) marks participation:
 
 ```cpp
 #define INODE_SPECULATIVE_TELEMETRY_ACTIVE 0x40000000  // bit 30
@@ -84,7 +84,7 @@ Value | Name | Description
 
 3. **First use**: When the item is first used, bit 0 of `flags` is cleared (in macOS 27.2, bit 6 instead if the process is not allowed to trigger downloads). This is the key metric: speculative downloads that are used were useful.
 
-4. **Removal**: When the item is purged or deleted, `use_state` records how, and both "not used yet" bits are cleared. If the item is deleted, the attribute goes with it. If a purgeable item is only evicted, so that a dataless placeholder stays behind, the placeholder keeps the attribute, and `use_state` shows how the content was removed until it is downloaded again.
+4. **Removal**: When the item is purged or deleted, `use_state` records how, and both "not used yet" bits are cleared. If the item is deleted, the attribute goes with it. If a [purgeable item](/post/2026/12/22/APFS-Purgeable-Files) is only evicted, so that a dataless placeholder stays behind, the placeholder keeps the attribute, and `use_state` shows how the content was removed until it is downloaded again.
 
 ## Directory Integration
 

@@ -2,7 +2,7 @@
 layout: post
 title: Wrapped Keys
 series: "APFS Internals"
-series_part: 21
+series_part: 24
 categories: [file-systems, apfs]
 tags: [apfs, wrapped-keys, encryption]
 last_modified_at: 2026-12-22

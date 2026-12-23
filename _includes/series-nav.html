@@ -11,8 +11,12 @@
       <span class="series-position">Part {{ page.series_part }} of {{ total }}</span>
     </summary>
     <div class="series-divider"></div>
-    <ol class="series-toc">
-      {% for section in outline.sections %}{% for item in section.parts %}
+    <div class="series-toc">
+      {% for section in outline.sections %}
+      <div class="series-toc-section">
+      <p class="series-toc-heading" id="series-toc-{{ forloop.index }}">{{ section.title }}</p>
+      <ol aria-labelledby="series-toc-{{ forloop.index }}">
+      {% for item in section.parts %}
       {% assign post = published | where: "series_part", item.part | first %}
       {% if post and post.url == page.url %}
       <li class="current" aria-current="page"><span>{{ item.part }}. {{ post.title | remove: "2022 APFS Advent Challenge " }}</span></li>
@@ -21,8 +25,11 @@
       {% else %}
       <li class="coming-soon"><span>{{ item.part }}. {{ item.title }}</span></li>
       {% endif %}
-      {% endfor %}{% endfor %}
-    </ol>
+      {% endfor %}
+      </ol>
+      </div>
+      {% endfor %}
+    </div>
   </details>
 </nav>
 {% endif %}

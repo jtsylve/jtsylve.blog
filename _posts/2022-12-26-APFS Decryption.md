@@ -2,7 +2,7 @@
 layout: post
 title: Decryption
 series: "APFS Internals"
-series_part: 22
+series_part: 25
 categories: [file-systems, apfs]
 tags: [apfs, decryption, encryption]
 last_modified_at: 2026-12-22

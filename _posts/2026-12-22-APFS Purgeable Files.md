@@ -2,7 +2,7 @@
 layout: post
 title: Purgeable Files
 series: "APFS Internals"
-series_part: 28
+series_part: 27
 categories: [file-systems, apfs]
 tags: [apfs, purgeable, dataless]
 ---

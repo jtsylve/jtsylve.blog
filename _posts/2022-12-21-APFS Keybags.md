@@ -2,7 +2,7 @@
 layout: post
 title: Keybags
 series: "APFS Internals"
-series_part: 20
+series_part: 23
 categories: [file-systems, apfs]
 tags: [apfs, keybags, encryption]
 last_modified_at: 2026-12-22

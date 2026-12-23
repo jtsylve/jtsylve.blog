@@ -2,7 +2,7 @@
 layout: post
 title: Data Streams
 series: "APFS Internals"
-series_part: 16
+series_part: 17
 categories: [file-systems, apfs]
 tags: [apfs, data-streams, extents]
 last_modified_at: 2026-12-22

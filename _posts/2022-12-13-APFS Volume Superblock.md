@@ -2,7 +2,7 @@
 layout: post
 title: Volume Superblock Objects
 series: "APFS Internals"
-series_part: 12
+series_part: 13
 categories: [file-systems, apfs]
 tags: [apfs, volumes, superblock]
 last_modified_at: 2026-12-22

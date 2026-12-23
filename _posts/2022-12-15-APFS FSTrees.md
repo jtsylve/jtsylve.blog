@@ -2,7 +2,7 @@
 layout: post
 title: File System Trees
 series: "APFS Internals"
-series_part: 13
+series_part: 14
 categories: [file-systems, apfs]
 tags: [apfs, fstrees, volumes]
 last_modified_at: 2026-12-22

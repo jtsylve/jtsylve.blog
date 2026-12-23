@@ -2,7 +2,7 @@
 layout: post
 title: File Attribution Tags
 series: "APFS Internals"
-series_part: 29
+series_part: 28
 categories: [file-systems, apfs]
 tags: [apfs, attribution, code-signing]
 ---

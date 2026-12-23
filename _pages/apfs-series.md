@@ -6,9 +6,9 @@ permalink: /apfs/
 
 A deep dive into the Apple File System. The series began as the
 [2022 APFS Advent Challenge](/post/2022/11/27/APFS-Advent-Challenge-2022) and has
-since grown into a 29-part reference covering the container layer, B-Trees, the
-volume and file-system layer, integrity and encryption, and APFS's advanced
-features. The original posts have been [revised and kept up to
+since grown into a 29-part reference covering the container layer, B-Trees,
+volumes and files, snapshots, sealed volumes, encryption, and purgeable space.
+The original posts have been [revised and kept up to
 date](/post/2026/06/01/Revisiting-the-APFS-Series) rather than left as 2022
 snapshots. The on-disk structures documented throughout are current as of macOS
 27.3.1 (`apfs-3288.60.11.0.1`).

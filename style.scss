@@ -799,21 +799,33 @@ footer {
   }
 
   .series-toc {
-    list-style: none;
-    padding: var(--space-2) var(--space-6) var(--space-3);
-    margin: 0;
-    max-height: 300px;
-    overflow-y: auto;
+    padding: var(--space-3) var(--space-6) var(--space-4);
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    grid-template-rows: repeat(9, auto);
-    grid-auto-flow: column;
-    column-gap: var(--space-6);
+    grid-template-columns: repeat(3, 1fr);
+    gap: var(--space-4) var(--space-6);
+
+    @include tablet {
+      grid-template-columns: 1fr 1fr;
+    }
 
     @include mobile {
       grid-template-columns: 1fr;
-      grid-template-rows: auto;
-      grid-auto-flow: row;
+      max-height: 420px;
+      overflow-y: auto;
+    }
+
+    ol {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    .series-toc-heading {
+      margin: 0 0 var(--space-1);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--color-text-tertiary);
     }
 
     li {

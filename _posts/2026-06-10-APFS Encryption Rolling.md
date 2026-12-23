@@ -2,7 +2,7 @@
 layout: post
 title: Encryption Rolling
 series: "APFS Internals"
-series_part: 23
+series_part: 26
 categories: [file-systems, apfs]
 tags: [apfs, encryption, rolling]
 last_modified_at: 2026-12-22

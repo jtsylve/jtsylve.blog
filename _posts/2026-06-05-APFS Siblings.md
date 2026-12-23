@@ -2,7 +2,7 @@
 layout: post
 title: Hard Links and Siblings
 series: "APFS Internals"
-series_part: 15
+series_part: 16
 categories: [file-systems, apfs]
 tags: [apfs, hard-links, siblings]
 last_modified_at: 2026-12-22

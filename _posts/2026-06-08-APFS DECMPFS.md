@@ -2,7 +2,7 @@
 layout: post
 title: Transparent Compression (DECMPFS)
 series: "APFS Internals"
-series_part: 17
+series_part: 18
 categories: [file-systems, apfs]
 tags: [apfs, compression, decmpfs]
 last_modified_at: 2026-12-22

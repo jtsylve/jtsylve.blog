@@ -2,7 +2,7 @@
 layout: post
 title: Inode and Directory Records
 series: "APFS Internals"
-series_part: 14
+series_part: 15
 categories: [file-systems, apfs]
 tags: [apfs, inodes, directories]
 last_modified_at: 2026-12-22

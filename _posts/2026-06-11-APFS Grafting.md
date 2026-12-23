@@ -2,7 +2,7 @@
 layout: post
 title: Volume Grafting
 series: "APFS Internals"
-series_part: 25
+series_part: 22
 categories: [file-systems, apfs]
 tags: [apfs, grafting, cryptex]
 last_modified_at: 2026-12-22

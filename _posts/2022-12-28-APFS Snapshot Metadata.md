@@ -2,7 +2,7 @@
 layout: post
 title: Snapshot Metadata
 series: "APFS Internals"
-series_part: 24
+series_part: 20
 categories: [file-systems, apfs]
 tags: [apfs, snapshots]
 last_modified_at: 2026-12-22

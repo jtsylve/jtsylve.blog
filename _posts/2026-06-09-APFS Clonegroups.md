@@ -2,7 +2,7 @@
 layout: post
 title: Clonegroups
 series: "APFS Internals"
-series_part: 18
+series_part: 19
 categories: [file-systems, apfs]
 tags: [apfs, clonegroups, copy-on-write]
 last_modified_at: 2026-12-22
