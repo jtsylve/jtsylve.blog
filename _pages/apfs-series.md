@@ -11,7 +11,7 @@ volume and file-system layer, integrity and encryption, and APFS's advanced
 features. The original posts have been [revised and kept up to
 date](/post/2026/06/01/Revisiting-the-APFS-Series) rather than left as 2022
 snapshots. The on-disk structures documented throughout are current as of macOS
-27.2 (`apfs-3288.41.1`).
+27.3.1 (`apfs-3288.60.11.0.1`).
 
 {% assign outline = site.data.series | where: "name", "APFS Internals" | first %}
 {% assign published = site.posts | where: "series", "APFS Internals" %}
