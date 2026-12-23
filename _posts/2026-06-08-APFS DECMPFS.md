@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 17
 categories: [file-systems, apfs]
 tags: [apfs, compression, decmpfs]
-last_modified_at: 2026-06-15
+last_modified_at: 2026-12-22
 ---
 
 APFS supports transparent file compression through the DECMPFS (Decompression File System) framework, shared with HFS+. Compressed files appear normal to applications but store their data in a compressed form on disk, significantly reducing space usage on system volumes. This post covers the on-disk format, compression types, and how to parse compressed files.
@@ -43,17 +43,19 @@ Type | Algorithm | Location | Notes
 1 | None | xattr | Small files stored uncompressed inline
 3 | zlib | xattr | Small zlib-compressed files
 4 | zlib | resource fork | Larger zlib-compressed files
-5 | Dataless | none | Data fetched on demand (iCloud/network)
+5 | Dataless | none | Data supplied by the local document-versions daemon (`revisiond`); not a cloud placeholder
 7 | LZVN | xattr | Fast LZ77 variant (macOS 10.9+)
 8 | LZVN | resource fork | Larger LZVN files
-9 | None | xattr | Uncompressed data stored inline
+9 | None | xattr | Uncompressed data stored inline after a `0xCC` marker byte
 10 | None | resource fork | 64KB chunks, uncompressed
 11 | LZFSE | xattr | High-efficiency entropy-coded (macOS 10.11+)
 12 | LZFSE | resource fork | Larger LZFSE files
 13 | LZBITMAP | xattr | Block bitmap compression
 14 | LZBITMAP | resource fork | Larger LZBITMAP files
+15 | LZ4 | xattr | Small LZ4-compressed files (supported by macOS 27.2, but not by macOS 15.7)
+16 | LZ4 | resource fork | Larger LZ4 files (supported by macOS 27.2, but not by macOS 15.7)
 
-Odd-numbered types (3, 7, 9, 11, 13) store data inline in the extended attribute. Even-numbered types (4, 8, 10, 12, 14) store data in the resource fork.
+Apart from types 1 and 5, odd-numbered types (3, 7, 9, 11, 13, 15) store data inline in the extended attribute, and even-numbered types (4, 8, 10, 12, 14, 16) store data in the resource fork.
 
 ### Dataless Files
 
@@ -66,6 +68,8 @@ Special compression types represent files whose content is not stored locally:
 
 These are placeholders for iCloud-synced or network-mounted content. The metadata (size, permissions) exists locally, but the data is fetched on demand.
 
+Directories can be dataless too. For a dataless directory, `uncompressed_size` holds the number of entries instead of a size. For `DATALESS_PKG_CMPFS_TYPE`, a directory that is presented as a single package, the low 40 bits hold the total size and the upper 24 bits hold the number of entries.
+
 ## Parsing a Compressed File
 
 1. Check the `UF_COMPRESSED` flag (bit 5 of `bsd_flags` in `j_inode_val_t`).
@@ -73,8 +77,8 @@ These are placeholders for iCloud-synced or network-mounted content. The metadat
 3. Verify `compression_magic` equals `DECMPFS_MAGIC`.
 4. Read `compression_type` to determine the algorithm and data location.
 5. Locate the compressed data:
-   - **Inline (types 1, 3, 7, 9, 11, 13):** Data follows the header in `attr_bytes`.
-   - **Resource fork (types 4, 8, 10, 12, 14):** Data is in the `com.apple.ResourceFork` extended attribute.
+   - **Inline (types 1, 3, 7, 9, 11, 13, 15):** Data follows the header in `attr_bytes`. For every type but 1 it is a single chunk and may begin with a stored-chunk marker (see below).
+   - **Resource fork (types 4, 8, 10, 12, 14, 16):** Data is in the `com.apple.ResourceFork` extended attribute.
 6. Decompress using the appropriate algorithm.
 
 ## Resource Fork Chunking
@@ -83,32 +87,32 @@ Resource fork compression types split data into 65,536-byte (64 KB) chunks, each
 
 ### Fixed-offset scheme (Type 4, zlib)
 
-The resource fork begins with a 256-byte classic HFS+ resource-fork header whose big-endian `data_offset` equals `0x104` (`struct decmpfs_rsrc_chunk_table_fixed`). At fixed resource-fork offset `0x104` a little-endian `uint32_t` chunk count is stored, and at `0x108` a chunk table follows: one 8-byte entry per chunk, each a `[offset, length]` pair of little-endian `uint32_t`s. Each chunk's `offset` is relative to `0x104`, so chunk `i`'s compressed bytes start at resource-fork byte `0x104 + offset[i]` and run for `length[i]` bytes. The resource fork ends with a constant 50-byte HFS+ resource-map trailer.
+The resource fork begins with a 256-byte classic HFS+ resource-fork header whose big-endian `data_offset` equals `0x100`. At `0x100` a big-endian `uint32_t` gives the length of the resource data that follows. At fixed resource-fork offset `0x104` a little-endian `uint32_t` chunk count is stored, and at `0x108` a chunk table follows (`struct decmpfs_rsrc_chunk_table_fixed`): one 8-byte entry per chunk, each a `[offset, length]` pair of little-endian `uint32_t`s. Each chunk's `offset` is relative to `0x104`, so chunk `i`'s compressed bytes start at resource-fork byte `0x104 + offset[i]` and run for `length[i]` bytes. The resource fork ends with a constant 50-byte HFS+ resource-map trailer.
 
-### Absolute-offset scheme (Types 8, 10, 12, 14)
+### Absolute-offset scheme (Types 8, 10, 12, 14, 16)
 
 There is no resource-fork header, no stored chunk count, and no `cmpf` resource map. At resource-fork byte `0`, an array of `num_chunks + 1` little-endian 4-byte absolute offsets begins (`struct decmpfs_rsrc_chunk_table_abs`), where `num_chunks = ceil(uncompressed_size / 65536)`. Read `offsets[i]` at byte `4 * i`. Chunk `i` spans `[offsets[i], offsets[i+1])`, so its compressed length is `offsets[i+1] - offsets[i]`. The final entry `offsets[num_chunks]` equals the total resource-fork size.
 
 ### Stored chunks
 
-In both schemes a chunk that would not shrink under compression is stored uncompressed, flagged by a marker as its first byte. When a chunk's first byte equals the algorithm's marker, skip that byte and copy the remaining `length - 1` bytes verbatim; otherwise decompress with the type's algorithm. The markers are zlib/LZFSE/LZBITMAP = `0xFF`, LZVN = `0x06`, and none (type 10) = `0xCC`.
+A chunk that would not shrink under compression is stored uncompressed, flagged by a marker as its first byte. This applies to both resource fork schemes and to the single chunk of an inline type. When a chunk's first byte equals the algorithm's marker, skip that byte and copy the remaining `length - 1` bytes verbatim; otherwise decompress with the type's algorithm. The markers are zlib/LZFSE/LZBITMAP/LZ4 = `0xFF`, LZVN = `0x06`, and none (types 9 and 10) = `0xCC`. Chunks of types 9 and 10 always begin with the marker.
 
 ## Interaction with APFS
 
-When the kernel hides extended attributes from userland for compressed files:
-- `com.apple.decmpfs` is always hidden
-- `com.apple.ResourceFork` is hidden when it contains compression data
+By default, the kernel hides the extended attributes that hold compression data from userland:
+- `com.apple.decmpfs` is hidden on compressed files, and on [purgeable files](/post/2026/12/22/APFS-Purgeable-Files) even when they are not compressed
+- `com.apple.ResourceFork` is hidden on compressed files
 
-This means forensic tools accessing raw APFS structures will see these attributes, but tools going through the VFS layer will not. The `INODE_HAS_UNCOMPRESSED_SIZE` flag (0x40000) in `internal_flags` indicates the inode's `uncompressed_size` field is valid.
+Tools that parse raw APFS structures always see these attributes. Tools that go through the VFS layer see them only if they pass the `XATTR_SHOWCOMPRESSION` option to `getxattr` and `listxattr`. The `INODE_HAS_UNCOMPRESSED_SIZE` flag (0x40000) in `internal_flags` indicates the inode's `uncompressed_size` field is valid.
 
 On [sealed volumes](/post/2022/12/20/APFS-Sealed-Volumes), compressed data integrity is verified through the sealed volume's hash tree. The `apfs_verify_uncompressed_data` function checks decompressed blocks against expected hashes.
 
 ## Forensic Considerations
 
 - Transparent compression is extremely common on macOS system volumes. Most files in `/System` and `/usr` are compressed.
-- The reported file size (in the inode) is the _compressed_ size (allocated extents). The _actual_ size is in `uncompressed_size` from the decmpfs header or the inode's extended field.
+- The size reported to applications is the _uncompressed_ size. It is stored in the decmpfs header and, when `INODE_HAS_UNCOMPRESSED_SIZE` is set, in the inode's fixed `uncompressed_size` field. The _compressed_ size has to be taken from the resource fork's data stream or from the length of the `com.apple.decmpfs` attribute; do not expect the inode's own data stream field to describe the content.
 - Tools that read raw disk data must handle decompression to access file contents.
-- The compression type reveals which macOS version created the file: LZVN (10.9+), LZFSE (10.11+), LZBITMAP (macOS 11+).
+- The compression type indicates the earliest macOS version that could have created the file: LZVN (10.9+), LZFSE (10.11+), LZBITMAP (macOS 11+).
 - Dataless files (types 0x80000001, 0x80000002) indicate cloud-synced content whose data was never stored locally or has been evicted.
 
 ## Conclusion

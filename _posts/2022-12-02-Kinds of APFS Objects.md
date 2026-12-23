@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 2
 categories: [file-systems, apfs]
 tags: [apfs, objects, virtual, physical, ephemeral]
-last_modified_at: 2026-06-01
+last_modified_at: 2026-12-22
 ---
 
 As we discussed in [our last post](/post/2022/12/01/Anatomy-of-an-APFS-Object), _objects_ are the fundamental building blocks of APFS.  While there are many different object _types_, each individual object can be one of three _kinds_: _physical_, _virtual_, or _ephemeral_.  While each of these objects can be found on disk, there are differences in their lifetimes as well as the techniques needed to locate them.
@@ -34,17 +34,17 @@ Another feature of OMAPs is that they can extend the lifetime of objects from ea
 
 The copy-on-write nature of APFS objects is great for fault tolerance.  For example, if power is lost while a transaction is only partially through the process of being written to disk, data corruption can be avoided, because the system can just revert to the latest _valid_ transaction.  This completely removes the need for a file system transaction log.
 
-Of course, `CoW` comes at a cost.  There are some objects that need to be updated much too frequently to be flushed to disk as part of a transaction on every change.  These frequently-updated objects also tend to not require strict data integrity guarantees or strong fault tolerances.  Two prime examples are the objects that track performance counters and garbage collection state.
+Of course, `CoW` comes at a cost.  There are some objects that need to be updated much too frequently to be flushed to disk as part of a transaction on every change.  Two prime examples are the _space manager_, which tracks the blocks that are in use, and the _reaper_, which tracks garbage collection state.
 
-Some objects require no persistence at all and are only resident in-memory.  Since we won't find those on disk, we don't need to be concerned with them at the moment.  Others spend the majority of their lifetimes in-memory when APFS is mounted and are only flushed to disk periodically (or when APFS is cleanly unmounted) for persistence.  These types of objects are known as _ephemeral_.
+Some objects require no persistence at all and are only resident in-memory.  Since we won't find those on disk, we don't need to be concerned with them at the moment.  Others spend their lifetimes in memory while APFS is mounted, and a complete copy of them is written to disk as part of every checkpoint.  These types of objects are known as _ephemeral_.
 
 Like virtual objects, ephemeral objects are not located at fixed locations on disk and there is no direct mapping between `oid` and storage blocks. Ephemeral objects are "owned" by _checkpoint maps_, which are responsible for managing their on-disk lifetime and providing translation capabilities between `oid` and on-disk storage locations (more on these in the future). Specifically, each checkpoint map entry stores the ephemeral object's `oid`, type, subtype, size, and the physical block address where the object was written in the _checkpoint data area_.
 
-Given that we have limited guarantees about when and how often these objects are flushed to disk, ephemeral objects are limited to only those that are not critical to preserving the integrity of users' data, and that can be reconstructed entirely (or from previous versions) on-demand. Still, ephemeral objects play an important role in APFS. We will discuss several of the kinds of objects throughout this series.
+Changes to ephemeral objects reach the disk only when a checkpoint is written, but every checkpoint contains the full set of them, not just the ones that changed. They are essential to the container: if any one of them is missing or damaged, the checkpoint that it belongs to is considered invalid. We will discuss several of these kinds of objects throughout this series.
 
 ## Copy-on-Write Universality
 
-Regardless of storage method, APFS objects on disk are never modified in place. When an object is modified, the updated copy is always written to a new location. For physical objects, this means the modified copy receives a new `oid` (since the `oid` is the block address). For virtual objects, the modified copy retains the same `oid` but gets a new `xid`, and the object map is updated to point to the new physical location. For ephemeral objects, the modified copy is written to a new position in the checkpoint data area on the next checkpoint flush.
+Regardless of storage method, APFS objects on disk are not modified in place. When an object is modified, the updated copy is written to a new location. The one notable exception is the copy of the container superblock in block zero, which is overwritten in place (for example, at unmount); the authoritative superblocks in the checkpoint descriptor area are not. For physical objects, this means the modified copy receives a new `oid` (since the `oid` is the block address). For virtual objects, the modified copy retains the same `oid` but gets a new `xid`, and the object map is updated to point to the new physical location. For ephemeral objects, the modified copy is written to a new position in the checkpoint data area on the next checkpoint flush.
 
 This universal copy-on-write guarantee is what makes APFS crash-safe without needing a traditional journal: if a crash occurs mid-write, the previous version of every object remains intact at its original location.
 

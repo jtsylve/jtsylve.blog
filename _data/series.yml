@@ -79,3 +79,7 @@
           title: "Fusion Containers"
         - part: 27
           title: "Speculative Telemetry"
+        - part: 28
+          title: "Purgeable Files"
+        - part: 29
+          title: "File Attribution Tags"

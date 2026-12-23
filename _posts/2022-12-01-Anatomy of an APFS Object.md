@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 1
 categories: [file-systems, apfs]
 tags: [apfs, objects, blocks]
-last_modified_at: 2026-06-15
+last_modified_at: 2026-12-22
 ---
 
 APFS is a _copy-on-write_ file system, consisting of a set of immutable objects that are the fundamental building blocks of the file system's design.  _APFS objects_ are made up of one or more fixed-size _blocks_.  Block sizes are configurable at the time of formatting a new container.  Valid block sizes are any power-of-two sized value between 4 KiB and 64 KiB of data, and must always be an integer multiple of the block size of the underlying storage device.  At the time of this writing, the default (and thus most common) block size is 4 KiB.
@@ -37,7 +37,7 @@ The object headers are immediately followed by type-specific data, and any remai
 
 The integrity of an on-disk APFS object's data can be verified by calculating a `Fletcher-64` checksum of all the object's data after the first 8 bytes. This checksum can be compared with the value of the `o_cksum` field in the object's header. If these values do not match, then the object is either only partially flushed to disk or is otherwise corrupted. Note that like most uses of checksums, this is not a security feature, but is only used to detect unintentionally corrupted data.
 
-The checksum has an elegant verification property: when stored at the position of `o_cksum`, it causes the Fletcher-64 sums over the _entire_ block (including the checksum field) to equal zero. This means verification can be performed in a single pass without skipping the checksum field or comparing against a stored value.
+To verify an object, run the calculation over everything after the first 8 bytes and compare the result with the stored `o_cksum`. The check values are chosen so that both Fletcher sums become zero if the two checksum words are processed _after_ the data. Because the checksum is stored at the start of the object, a single pass over the whole block in on-disk order does _not_ produce zero: skip the checksum field, or feed it in last.
 
 ```cpp
 uint64_t fletcher64(const void* data, size_t size) {
@@ -80,7 +80,7 @@ uint64_t fletcher64(const void* data, size_t size) {
 
 ## Object and Transaction IDs
 
-Each object has a unique 8-byte object identifier (`oid`), which is stored in the header's `o_oid` field, along with an 8-byte transaction identifier (`xid`).  Most APFS objects are immutable.  When a change is made and flushed to disk, an entirely new object is created elsewhere on disk and is assigned the same `oid` as the original object, but with a higher `xid`.  
+Each object has a unique 8-byte object identifier (`oid`), which is stored in the header's `o_oid` field, along with an 8-byte transaction identifier (`xid`).  Most APFS objects are immutable.  When a change is made and flushed to disk, an entirely new object is created elsewhere on disk with a higher `xid`. Virtual and ephemeral objects keep the same `oid` as the original object, while the `oid` of a _physical_ object changes, because it is the object's block address.  
 
 Once the updated object has been fully flushed to disk, and all other objects that reference the original object have been updated to reference the newer object, the transaction is considered complete and the original object's blocks are free to be reused by APFS.  While these blocks are not immediately wiped for reuse, the lifetime of unreferenced objects is relatively short.
 
@@ -133,7 +133,7 @@ B-Tree objects also contain subtypes, which help identify the specific purpose o
 | Object Subtype | Subtype Identifier | Description | Key Structure | Value Structure |
 | --------------- | --------------- | ----------- | ------------- | --------------- |
 | SPACEMAN_FREE_QUEUE | 0x09 | Space Manager Free-Space Queue | `spaceman_free_queue_key_t` | `spaceman_free_queue_val_t` |
-| EXTENT_LIST_TREE | 0x0a | Logical to Physical Mapping of Extents | `paddr_t` | `prange_t` |
+| EXTENT_LIST_TREE | 0x0a | Logical to Physical Mapping of Extents | `uint64_t` (logical block offset) | `prange_t` |
 | OMAP | 0x0b | Object Map | `omap_key_t` | `omap_val_t` |
 | FSTREE | 0x0e | File-System Record Tree | `j_key_t` | _variable_ |
 | BLOCKREFTREE | 0x0f | Extent Reference Tree | `j_phys_ext_key_t` | `j_phys_ext_val_t` |
@@ -185,9 +185,9 @@ When parsing type fields, the following masks separate the components:
 
 Object identifiers and transaction identifiers follow specific allocation rules:
 
-- The first 1024 identifiers (0 through 0x3FF) are reserved (`OID_RESERVED_COUNT`) and must not be assigned to new objects; this reservation applies to physical, virtual, and ephemeral objects alike. New ephemeral and virtual objects are then assigned monotonically increasing `oid` values from the container's `nx_next_oid` counter, which is initialized to 0x400 for new containers.
+- The first 1024 identifiers (0 through 0x3FF) are reserved (`OID_RESERVED_COUNT`) and are not assigned to new virtual or ephemeral objects. Both kinds are assigned monotonically increasing `oid` values from the container's `nx_next_oid` counter, which is initialized to 0x400 for new containers. The reservation does not apply to physical objects: their `oid` is a block address, so values below 0x400 are normal.
 - `OID_INVALID` (0) represents an invalid or unset object identifier.
 - `OID_NX_SUPERBLOCK` (1) is reserved for the container superblock.
-- Transaction identifiers (`xid`) are also monotonically increasing from `nx_next_xid`. A zero `xid` is invalid. Exhausting the 64-bit `xid` space is treated as an unrecoverable error.
+- Transaction identifiers (`xid`) are also monotonically increasing from `nx_next_xid`. A zero `xid` is invalid. The 64-bit `xid` space is so large that exhausting it is not a practical concern.
 - When writing new objects, unused space within blocks must be zero-filled. This ensures that future format versions can safely add fields to existing structures without encountering garbage data.
 

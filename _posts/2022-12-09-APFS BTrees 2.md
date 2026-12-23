@@ -5,18 +5,18 @@ series: "APFS Internals"
 series_part: 7
 categories: [file-systems, apfs]
 tags: [apfs, btrees, indexing]
-last_modified_at: 2026-06-01
+last_modified_at: 2026-12-22
 ---
 
 Mastering the skill of B-Tree traversal is essential in parsing information from APFS. Our [last post](/post/2022/12/08/APFS-BTrees) gave an overview of APFS B-Trees, their layout, and on-disk node structures.  Today, we will discuss applying that knowledge to perform enumeration and fast lookups of referenced objects.  
 
 ## Overview
 
-Traversal of APFS B-Trees always starts at the _root node_, which can be identified by having the `BTNODE_ROOT` bit-flag set in the `bt_flags` field of its `btree_node_phys_t` header. Each B-Tree can only have a single root node. Root nodes only differ from the other nodes in that their storage space is slightly more limited to make room for the `btree_info_t` structure, which stores information about the entire tree.
+Traversal of APFS B-Trees always starts at the _root node_, which can be identified by having the `BTNODE_ROOT` bit-flag set in the `btn_flags` field of its `btree_node_phys_t` header. Each B-Tree can only have a single root node. Root nodes only differ from the other nodes in that their storage space is slightly more limited to make room for the `btree_info_t` structure, which stores information about the entire tree.
 
 You can visualize an APFS B-Tree as a root node on the highest level, branching downward for each generation of children. The nodes at the lowest level (level-zero) are called _leaf nodes_ and have the `BTNODE_LEAF` bit-flag in their header. Single-level B-Trees consist of a solitary node that is both a root and leaf node. Two-level B-Trees have a single root node whose immediate children are leaf nodes. B-Trees with more than two levels will have intermediary nodes that are neither root nor leaf nodes.
 
-Unique, sortable keys reference each value in a B-Tree. When a B-Tree is created, the _key/value pairs_ (k/v) are sorted in a context-specific manner that is specific to how the tree is used.  The pairs are then written to as few level-zero leaf nodes as possible.  The leaf nodes are evenly allocated among parent nodes, which reference their children by storing a copy of the first key in the child, which is mapped to the child node’s _object identifier_ (`oid`).  Higher order levels are created, as necessary, until reaching a single root node.
+Unique, sortable keys reference each value in a B-Tree. The _key/value pairs_ (k/v) are kept sorted in a manner that is specific to how the tree is used. A new tree is a single node that is both the root and a leaf. When a node becomes full, it is split, and its parent references each child by storing a copy of the first key in the child, which is mapped to the child node’s _object identifier_ (`oid`). When the root node itself becomes full, its entries are moved to a new child node and the tree gains a level. The root always remains the same object. Nodes are not necessarily full or evenly filled.
 
 ## Enumerating B-Trees
 
@@ -33,7 +33,7 @@ _NOTE: B-Trees with the `BTREE_ALLOW_GHOSTS` flag can sparsely populate values. 
 Leaf nodes give direct access to values, so no further effort is required in these cases. For non-leaf nodes, the stored value is interpreted differently depending on whether the tree is hashed:
 
 - **Standard (non-hashed) trees:** The value is a plain object identifier (`oid_t`) pointing to the child node.
-- **Hashed trees** (used by [sealed volumes](/post/2022/12/20/APFS-Sealed-Volumes)): The value is a `btn_index_node_val_t` structure containing both the child's object identifier and a cryptographic hash of the child node's contents. During traversal of hashed trees, verify that the child's computed hash matches the stored hash to detect corruption or tampering.
+- **Hashed trees** (used by [sealed volumes](/post/2022/12/20/APFS-Sealed-Volumes)): The value is a `btn_index_node_val_t` structure containing both a reference to the child node and a cryptographic hash of the child node's contents. The `binv_child_oid` stored in a hashed node is _relative_: add the object identifier of the tree's root node to it to get the child's actual object identifier. Only the bytes of the hash that are in use are stored, so the value is 8 bytes plus the size of the hash (40 bytes for SHA-256). During traversal of hashed trees, verify that the child's computed hash matches the stored hash to detect corruption or tampering.
 
 The btree info may contain either the `BTREE_EPHEMERAL` or `BTREE_PHYSICAL` flags or neither. This indicates whether non-root nodes are _physical_, _ephemeral_, or _virtual objects_. Physical nodes can be directly addressed by their object identifiers. Ephemeral nodes need to be looked up using [Checkpoint Maps](/post/2022/12/07/APFS-Checkpoint-Maps). Virtual nodes require querying Object Maps (discussed in the next post). In all cases, locate each child node using the appropriate method and continue the enumeration process.
 
@@ -47,7 +47,7 @@ Nodes in trees with the `BTREE_NOHEADER` flag have their 32-byte `obj_phys_t` he
 
 ## Sequential Insert Optimization
 
-Trees with the `BTREE_SEQUENTIAL_INSERT` flag maintain a pointer to the last leaf node, enabling a fast path for sequential insertions. When a new key is greater than all existing keys, the insertion targets the last leaf directly rather than traversing from the root. This is common for extent trees and free queues where keys (addresses or transaction IDs) tend to increase monotonically.
+The `BTREE_SEQUENTIAL_INSERT` flag is a hint that new keys are usually added at the end of the tree. It changes how full nodes are split. Normally, a split divides the entries between the old and new nodes. When this flag is set and the new key belongs at the end of a full node, the existing entries stay where they are and only the new entry is placed in the new node. This keeps the nodes of trees with increasing keys densely packed. The flag has no effect on how a tree is parsed.
 
 ## Conclusion
 

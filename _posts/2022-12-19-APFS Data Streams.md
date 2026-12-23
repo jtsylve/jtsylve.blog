@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 16
 categories: [file-systems, apfs]
 tags: [apfs, data-streams, extents]
-last_modified_at: 2026-06-01
+last_modified_at: 2026-12-22
 ---
 
 Data in APFS that is too large to store within records is stored elsewhere on disk and referenced by _data streams (`dstreams`)_.  Similar to _non-resident attributes_ in NTFS, APFS data streams manage a set of _extents_ that reference the number and order of blocks on the disk which contain external data.  In this post, we will discuss how _data streams_ are used in APFS to manage one or more [forks](https://en.wikipedia.org/wiki/Fork_(file_system)) of data in inodes as well as their record structures in the [_File System Tree_](/post/2022/12/15/APFS-FSTrees).
@@ -33,7 +33,7 @@ The logical _size_ and _allocated size_ of a `dstream` may differ.  The _allocat
 
 The `default_crypto_id` comes into play when we're dealing with encrypted volumes.  We will discuss more about APFS encryption in a future post.
 
-The `total_bytes_written` and `total_bytes_read` fields are performance counters we can use to determine how often a data stream has been read-from or written-to.  They are only periodically updated, and more research is needed to determine what triggers these values to be flushed to disk.  Both values are allowed to overflow and reset from zero, so their utility for forensic analysis is relatively limited.
+The `total_bytes_written` and `total_bytes_read` fields are performance counters we can use to determine how often a data stream has been read-from or written-to.  The counters are updated in memory as the file is read (including through memory mapping) and written, and they reach the disk when the inode record is next written. A cloned file starts with a copy of the source's counters, so the values of a clone include activity from before it existed.  Both values are allowed to overflow and reset from zero, so their utility for forensic analysis is relatively limited.
 
 ## Extended Attributes
 
@@ -76,9 +76,20 @@ XATTR_FILE_SYSTEM_OWNED | 0x00000004 | The extended attribute record is owned by
 XATTR_RESERVED_8 | 0x00000008 | _reserved_
 XATTR_PRIVATE_DSTREAM | 0x00000010 | The data is stored in a private temporary inode's data stream (combined with `XATTR_DATA_STREAM`)
 
-Exactly one of `XATTR_DATA_EMBEDDED` or `XATTR_DATA_STREAM` must be set. The maximum embedded payload size is 3804 bytes (`XATTR_MAX_EMBEDDED_SIZE`); xattrs exceeding this must use a data stream.
+Exactly one of `XATTR_DATA_EMBEDDED` or `XATTR_DATA_STREAM` must be set. For attributes set by programs, the record's value, including its four-byte header, can be at most 3804 bytes (`XATTR_MAX_EMBEDDED_SIZE`), which leaves 3800 bytes for the data; larger attributes use a data stream, as do attributes whose key and value would not fit in a tree node. Some attributes are treated specially: a resource fork is always written to a data stream, and `com.apple.decmpfs` data larger than 128 bytes can be as well.
 
 Like NTFS attributes, APFS extended attributes that are small enough can store their data directly in the attribute record itself. In these instances, the `XATTR_DATA_EMBEDDED` flag will be set and the stream's data is stored in the `xdata` field.
+
+Instead, when the `XATTR_DATA_STREAM` flag is set, `xdata` stores a `j_xattr_dstream_t` structure.
+
+```cpp
+typedef struct j_xattr_dstream {
+    uint64_t xattr_obj_id; // 0x00
+    j_dstream_t dstream;   // 0x08
+};                         // 0x30
+```
+- `xattr_obj_id`: The object identifier of the extended attribute's data stream
+- `dstream`: The metadata of the extended attribute's data stream (see above)
 
 ### Well-Known Extended Attributes
 
@@ -97,20 +108,9 @@ Name | Description
 `com.apple.system.fs.speculative_telemetry` | Speculative download telemetry (kernel-internal)
 `com.apple.BootInfo` | Boot file/directory inode numbers (on root directory)
 
-Instead, when the `XATTR_DATA_STREAM` flag is set, `xdata` stores a `j_xattr_dstream_t` structure.
-
-```cpp
-typedef struct j_xattr_dstream {
-    uint64_t xattr_obj_id; // 0x00
-    j_dstream_t dstream;   // 0x08
-};                         // 0x30
-```
-- `xattr_obj_id`: The object identifier of the extended attribute's data stream
-- `dstream`: The metadata of the extended attribute's data stream (see above)
-
 ## Data Stream Extents
 
-Except for _Sealed Volumes_ (which we will discuss in the future), the _extents_ of a `dstream` are stored in the volume's _File System Tree_ as a set of records with the type `APFS_TYPE_FILE_EXTENT`.  For streams with non-contiguous data, there will be more than one extent record.
+Except for _Sealed Volumes_ (which we will discuss in the future), the _extents_ of a `dstream` are stored in the volume's _File System Tree_ as a set of records with the type `APFS_TYPE_FILE_EXTENT`. On encrypted volumes with the `APFS_INCOMPAT_SECONDARY_FSROOT` flag set, they are stored in the [secondary file-system tree](/post/2022/12/15/APFS-FSTrees) instead.  For streams with non-contiguous data, there will be more than one extent record.
 
 The _file extent record_ keys are of the type `j_file_extent_key_t` and encode the object identifier of the `dstream` in their record header, along with the logical offset of the extent in the stream.
 
@@ -139,7 +139,7 @@ typedef struct j_file_extent_val {
 ```
 - `len_and_flags`: A bit-field encoding the length (in bytes) of the extent in the 56 _least significant bits_ and its flags in the _most significant bits_
 - `phys_block_num`: The physical block number of the first block in the extent
-- `crypto_id`: The encryption key or tweak used in this extent (or zero if not encrypted)
+- `crypto_id`: The identifier of the encryption state used by this extent, or the block number from which its tweaks are computed (or zero if not encrypted)
 
 The eight _most significant bits_ of the `len_and_flags` field encode flags. Two flags are currently defined:
 
@@ -148,12 +148,12 @@ The eight _most significant bits_ of the `len_and_flags` field encode flags. Two
 {: style="margin-left: 0"}
 Name | Value | Description
 -----|-------|------------
-FEXT_CRYPTO_ID_IS_TWEAK | 0x01 | The `crypto_id` field contains a tweak value rather than a crypto state object identifier. Set when the volume uses single-key encryption (`APFS_FS_ONEKEY`).
+FEXT_CRYPTO_ID_IS_TWEAK | 0x01 | The extent is encrypted with the volume encryption key, and `crypto_id` holds the block number from which its tweaks are computed rather than the identifier of a crypto state object. Set on single-key volumes (`APFS_FS_ONEKEY`), and for files on per-file-key volumes that do not have a key of their own.
 FEXT_ALLOCATED_UNWRITTEN | 0x02 | The extent's physical blocks are allocated but have not yet been written with user data. Reading these blocks returns zeroes. Cleared once data is written.
 
 If the value of `phys_block_num` is zero, then the extent is _sparse_ and should be interpreted as containing all zero bytes.
 
-The `crypto_id` field is specific to encrypted volumes. For volumes using single-key encryption, it contains the AES-XTS tweak value. For per-file encryption, it matches the object identifier of the `j_crypto_key_t` record that describes the encryption state. New extents inherit their `crypto_id` from the `default_crypto_id` field of the containing `j_dstream_t`.
+The `crypto_id` field is specific to encrypted volumes. When `FEXT_CRYPTO_ID_IS_TWEAK` is set, it contains the block number from which the AES-XTS tweaks are computed (see [Decryption](/post/2022/12/26/APFS-Decryption)). For a file with its own key, it matches the object identifier of the `j_crypto_key_t` record that describes the encryption state. New extents of a file with its own key inherit their `crypto_id` from the `default_crypto_id` field of the containing `j_dstream_t`. A `default_crypto_id` of 4 stands for the volume encryption key: new extents then have the `FEXT_CRYPTO_ID_IS_TWEAK` flag set and store their physical block number in `crypto_id`. If an extent encrypted with the volume key does not have the flag set, use `phys_block_num` in its place.
 
 ## Physical Extent Records
 
@@ -178,7 +178,7 @@ typedef struct j_phys_ext_val {
 } j_phys_ext_val_t;          // 0x14
 ```
 - `len_and_kind`: A bit-field encoding the extent length in blocks (lower 60 bits via `PEXT_LEN_MASK`) and its kind (upper 4 bits via `PEXT_KIND_MASK`)
-- `owning_obj_id`: The identifier of the data stream that owns this extent. For a file's primary data stream, this is the inode's `private_id`. For an extended attribute's data stream, this is the `xattr_obj_id`.
+- `owning_obj_id`: The identifier of the object that the extent was allocated for. For a file's primary data stream, this is the inode number of the file that wrote the data, which is the same as its `private_id` unless the file has been involved in cloning. For an extended attribute's data stream, this is normally the `xattr_obj_id`. The values `~0` and `~1` mean that the owner is not known.
 - `refcnt`: The reference count for this extent. The extent's physical blocks can be freed when this count reaches zero.
 
 The `kind` field indicates the extent's relationship to snapshots. On a volume with no snapshots, the kind is always `APFS_KIND_NEW`. When snapshots exist, the kind helps determine whether an extent is shared with a snapshot and whether copy-on-write is needed.
@@ -205,19 +205,21 @@ When a file is cloned, the clone's `private_id` is set to the source's `private_
 
 ## Copy-on-Write Semantics
 
-Cloning a file in APFS (via `cp --clone` or the `clonefile` syscall) creates a new inode that shares all data extents with the source. Both the `INODE_WAS_CLONED` and `INODE_WAS_EVER_CLONED` flags are set on both files. The `j_dstream_id_val_t` reference count is incremented, but no physical data is duplicated.
+Cloning a file in APFS (via `cp -c` or the `clonefile` syscall) creates a new inode that shares all data extents with the source. Both the `INODE_WAS_CLONED` and `INODE_WAS_EVER_CLONED` flags are set on both files. The `j_dstream_id_val_t` reference count is incremented, but no physical data is duplicated.
 
-When a file with shared extents (`refcnt > 1` in its `j_phys_ext_val_t`) is subsequently modified:
+The clone itself only raises the reference count of the data stream; the reference counts of the physical extents do not change yet. When the contents of either file are first modified:
 
-1. New physical blocks are allocated for the modified range.
-2. A new `j_file_extent_val_t` is created pointing to the new blocks.
-3. A new `j_phys_ext_val_t` is created with `refcnt = 1`.
-4. The original `j_phys_ext_val_t`'s `refcnt` is decremented.
-5. If the original extent's `refcnt` reaches zero, its physical blocks are freed.
+1. If other files still use the data stream, a new data stream identifier is allocated for the file being modified, and all of its file extent records are copied to that identifier. The `refcnt` of every physical extent they reference is incremented, the file's `private_id` is updated, and the old data stream's reference count is decremented. If no other file uses the data stream, the file simply keeps it.
+2. The `INODE_WAS_CLONED` flag is cleared from the file.
+3. New physical blocks are allocated for the modified range, with a new `j_phys_ext_val_t` whose `refcnt` is 1.
+4. The file extent records are updated to point to the new blocks.
+5. The `refcnt` of the original physical extent is decremented for the replaced range. If it reaches zero, those blocks are freed.
 
-This means that after cloning, only the blocks that are actually modified require additional storage. Unmodified blocks remain shared between both files indefinitely (or until freed by both). The `INODE_WAS_EVER_CLONED` flag is never cleared once set, ensuring the file system always checks reference counts during writes to that inode, even if the clone is later deleted.
+Either file can be the one that moves to a new data stream, so the original file may end up with a `private_id` that differs from its inode number.
 
-On encrypted volumes with per-file keys, the clone initially receives a `crypto_id` of `APFS_UNASSIGNED_CRYPTO_ID` (`~0ULL`), meaning it continues using the original file's encryption state. If the clone is later modified, a new encryption state object is created for it with its own key.
+This means that after cloning, only the blocks that are actually modified require additional storage. Unmodified blocks remain shared between both files indefinitely (or until freed by both). The `INODE_WAS_EVER_CLONED` flag stays set after the data has been unshared, even if the other file is later deleted. It is cleared when the file is truncated to zero length, or when macOS checks the file's clone status in detail and finds that it no longer shares any blocks.
+
+What happens to the `default_crypto_id` of a clone depends on how the volume is encrypted. On volumes with the `APFS_FS_SCALEABLE_PFK` flag, the clone uses the same `default_crypto_id` as the source, and the reference count of that encryption state is incremented. On volumes with per-file keys that do not have that flag, the clone's `default_crypto_id` is set to `APFS_UNASSIGNED_CRYPTO_ID` (`~0ULL`) until its data is first modified, at which point it is given an encryption state of its own. The unassigned value never appears in a file extent record.
 
 ## Conclusion
 

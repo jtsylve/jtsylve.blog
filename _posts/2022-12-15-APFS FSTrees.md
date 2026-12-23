@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 13
 categories: [file-systems, apfs]
 tags: [apfs, fstrees, volumes]
-last_modified_at: 2026-06-15
+last_modified_at: 2026-12-22
 ---
 
 Each APFS volume has a logical file system stored on disk as a collection of File System Objects. Unlike other [APFS Objects](/post/2022/12/01/Anatomy-of-an-APFS-Object), File System Objects consist of one or more File System Records, which are stored in the volume’s File System Tree (FS-Tree). Each record stores specific information about a file or directory. Analyzing each record and associating them with other records with the same identifier gives a complete picture of the file system entry. This post will discuss how these records are organized in the volume's FS-Tree.
@@ -52,10 +52,10 @@ ROOT_DIR_PARENT | 1 | Sentinel parent ID for the root directory (not an actual i
 ROOT_DIR_INO_NUM | 2 | The volume’s root directory
 PRIV_DIR_INO_NUM | 3 | The private directory (`private-dir`), used for implementation-specific bookkeeping
 SNAP_DIR_INO_NUM | 6 | Snapshot metadata directory
-PURGEABLE_DIR_INO_NUM | 7 | Purgeable file references (reserved, no actual directory)
+PURGEABLE_DIR_INO_NUM | 7 | Parent identifier used by the records that list [purgeable files](/post/2026/12/22/APFS-Purgeable-Files) (there is no inode with this number)
 MIN_USER_INO_NUM | 16 | First inode number available for user content
 
-All inode numbers below 16 are reserved. On system volumes in a volume group with the `APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE` flag set, these same numbers are offset by `UNIFIED_ID_SPACE_MARK` (`0x0800000000000000`).
+All inode numbers below 16 are reserved. They have the same values on every volume, including both volumes of a volume group: the root directory is always inode 2 on disk. When macOS presents a System and Data volume as one file system, it has to tell the two root directories apart: `/` is reported as inode 2, and the root of the Data volume (`/System/Volumes/Data`) is reported as `SYSTEM_OBJ_ID_MARK + 2` (`0x0fffffff00000002`), even though it is also inode 2 on disk.
 
 ## File System Record Types
 
@@ -78,15 +78,32 @@ APFS_TYPE_SNAP_NAME | 11 | The name of a snapshot
 APFS_TYPE_SIBLING_MAP | 12 | A mapping from a hard link to its target inode
 APFS_TYPE_FILE_INFO | 13 | Additional information about file data
 
-On volumes with the `APFS_INCOMPAT_EXPANDED_RECORDS` flag set, the type value `APFS_TYPE_EXPANDED` (14) serves as a marker. When this type is set in `j_key_t`, the actual record subtype is stored in a separate byte at key offset +8. Known expanded subtypes:
+Not all of these are stored in the FS-Tree itself. `APFS_TYPE_SNAP_METADATA` and `APFS_TYPE_SNAP_NAME` records are stored in the volume's snapshot metadata tree, and `APFS_TYPE_EXTENT` records are stored in its extent-reference tree. All three trees use the same key format.
+
+On volumes with the `APFS_INCOMPAT_EXPANDED_RECORDS` flag set, the type value `APFS_TYPE_EXPANDED` (14) serves as a marker. When this type is set in `j_key_t`, the actual record subtype is stored as a 32-bit value at key offset +8. Known expanded subtypes:
 
 {: style="margin-left: 0"}
 Subtype | Description
 --------|------------
-16 | Purgeable file tracking
-17 | Tombstone records for deleted entries
-18 | Expanded directory statistics
-19 | Clone mapping records for file cloning
+16 | [Purgeable file](/post/2026/12/22/APFS-Purgeable-Files) tracking
+17 | [Tombstone](/post/2026/12/22/APFS-Purgeable-Files) records for files that were purged while the volume was not mounted and whose inode and directory entry have not been removed yet
+18 | [Expanded directory statistics](/post/2022/12/16/APFS-Inode-and-Directory-Records)
+19 | [Clone mapping records](/post/2026/06/09/APFS-Clonegroups) for file cloning
+
+All expanded keys begin with the same 12 bytes. Any fields that follow are packed, with no alignment padding.
+
+```cpp
+typedef struct j_expanded_key {
+    j_key_t hdr;       // 0x00
+    uint32_t subtype;  // 0x08
+} j_expanded_key_t;    // 0x0C
+```
+
+### The Secondary File System Tree
+
+On encrypted volumes with the `APFS_INCOMPAT_SECONDARY_FSROOT` flag set, the records are split between two trees. `APFS_TYPE_DSTREAM_ID`, `APFS_TYPE_CRYPTO_STATE`, `APFS_TYPE_FILE_EXTENT`, and the expanded record subtypes listed above are stored in the _secondary_ file-system tree (`apfs_secondary_fsroot_tree_oid`); everything else, including inodes, directory records, and extended attributes, stays in the main FS-Tree. Both trees use the same key format and ordering. On a volume that is not encrypted, all of the records stay in the main tree even if the flag is set.
+
+A parser that only walks the main tree of such a volume will find files but none of their extents.
 
 ## Key Encoding Details
 
@@ -96,9 +113,9 @@ When sorting FS-Tree records, the comparison proceeds in three stages:
 
 1. Compare object identifiers (lower 60 bits of `obj_id_and_type`) numerically.
 2. Compare types (upper 4 bits) numerically. This groups all record types for a single file system object together.
-3. For directory records and extended attributes, compare the remaining key data. For `j_drec_hashed_key_t`, compare `name_len_and_hash` numerically first, then name bytes. For `j_drec_key_t` and `j_xattr_key_t`, compare name bytes directly.
+3. Compare the rest of the key according to its type. For `j_drec_hashed_key_t`, compare the 22-bit hash (`name_len_and_hash >> 10`) first and then the name bytes; the length bits are not part of the hash comparison. For `j_drec_key_t` and `j_xattr_key_t`, compare the name bytes directly. Sibling links are ordered by sibling identifier, file extents by logical address, and file info records by their type and address field. Expanded records are ordered by subtype and then by the remaining key fields.
 
-This ordering ensures that all records for a single file system object (inode, directory entries, extents, xattrs, siblings) are stored adjacently in the tree, making it efficient to gather all information about a file in a single range scan.
+This ordering ensures that a file system object's inode, extended attributes, sibling links, and directory entries are stored adjacently in the tree. Other records have identifiers of their own and must be looked up separately: file extents and data stream identifiers use the data stream's identifier (the inode's `private_id`), crypto states use the `crypto_id`, sibling maps use the sibling identifier, and directory statistics use the key stored in the inode's extended fields.
 
 ## File System Object Composition
 

@@ -5,13 +5,14 @@ series: "APFS Internals"
 series_part: 10
 categories: [file-systems, apfs]
 tags: [apfs, reaper, garbage-collection]
+last_modified_at: 2026-12-22
 ---
 
 In our [post on Containers](/post/2022/12/05/APFS-Containers), we introduced the Reaper as the subsystem responsible for garbage collection in APFS. The Reaper handles deletions that are too large to complete within a single transaction, such as deleting an entire volume or cleaning up after a snapshot deletion. In this post, we will examine the Reaper's on-disk structures and its multi-phase state machine.
 
 ## Overview
 
-Each APFS container has exactly one Reaper, stored as an ephemeral object in the checkpoint data area. Its object identifier is recorded in the `nx_reaper_oid` field of the [NX Superblock](/post/2022/12/06/APFS-NX-Superblock). The Reaper runs in a dedicated kernel thread with throttled I/O priority, processing entries from a linked list of _reap list blocks_. When a handler cannot complete its work within a single transaction, it saves its progress in a state buffer and resumes in a new transaction.
+Each APFS container has exactly one Reaper, stored as an ephemeral object in the checkpoint data area. Its object identifier is recorded in the `nx_reaper_oid` field of the [NX Superblock](/post/2022/12/06/APFS-NX-Superblock). The Reaper runs in a dedicated kernel thread with a passive I/O policy, processing entries from a linked list of _reap list blocks_. When a handler cannot complete its work within a single transaction, it saves its progress in a state buffer and resumes in a new transaction.
 
 ## nx_reaper_phys_t
 
@@ -39,12 +40,12 @@ typedef struct nx_reaper_phys {
 - `nr_o`: The object header (type `OBJECT_TYPE_NX_REAPER`, ephemeral)
 - `nr_next_reap_id`: The identifier to assign to the next reap operation (initialized to 1)
 - `nr_completed_id`: The identifier of the most recently completed reap operation
-- `nr_head`: Object identifier of the first reap list block (zero if empty)
-- `nr_tail`: Object identifier of the last reap list block (zero if empty)
+- `nr_head`: Object identifier of the first reap list block (zero if the Reaper has never been used)
+- `nr_tail`: Object identifier of the last reap list block. The last block stays allocated after it is drained, so check `nrl_count` to tell whether anything is pending
 - `nr_flags`: Reaper state flags (see below)
 - `nr_rlcount`: Number of reap list blocks in the chain
-- `nr_type`: The object type currently being reaped
-- `nr_size`: Size parameter for the current reap operation
+- `nr_type`: The object type currently being reaped, including its storage flags
+- `nr_size`: The size in bytes of the object being reaped
 - `nr_fs_oid`: The volume object identifier associated with the current reap
 - `nr_oid`: Object identifier of the object being reaped (zero when idle)
 - `nr_xid`: Transaction identifier for the current operation
@@ -59,7 +60,7 @@ The state buffer allows reap handlers to save their position across transaction 
 {: style="margin-left: 0"}
 Name | Value | Description
 -----|-------|------------
-NR_BHM_FLAG | 0x00000001 | Must always be set (initialization flag)
+NR_BHM_FLAG | 0x00000001 | Set when the Reaper is created
 NR_CONTINUE | 0x00000002 | An object is partially reaped and requires continued processing
 
 ## Reap Lists
@@ -107,9 +108,9 @@ typedef struct nx_reap_list_entry {
 ```
 - `nrle_next`: Index of the next entry in the chain, or `0xFFFFFFFF`
 - `nrle_flags`: Entry flags (see below)
-- `nrle_type`: The object type to reap
-- `nrle_size`: Size parameter for the handler
-- `nrle_fs_oid`: Volume object identifier (zero for container-level objects)
+- `nrle_type`: The object type to reap, including its storage flags (the type itself is in the lower 16 bits)
+- `nrle_size`: The size of the object in bytes
+- `nrle_fs_oid`: Object identifier of the volume that owns the object (zero for container-level objects, and for a volume that is itself being deleted)
 - `nrle_oid`: Object identifier of the object to reap
 - `nrle_xid`: Transaction or reap identifier
 
@@ -122,9 +123,11 @@ NRLE_VALID | 0x00000001 | The entry contains valid data
 NRLE_REAP_ID_RECORD | 0x00000002 | Triggers a completion notification (updates `nr_completed_id`)
 NRLE_CALL | 0x00000004 | Triggers the reap handler for the specified object
 NRLE_COMPLETION | 0x00000008 | Marks the entry as a post-reap completion callback
-NRLE_CLEANUP | 0x00000010 | Triggers cleanup operations after reaping
+NRLE_CLEANUP | 0x00000010 | The entry is for an object map that stays in use: remove the mappings of deleted snapshots instead of destroying the map
 
-When an object is added to the Reaper, two entries are typically appended: a _call entry_ (`NRLE_VALID | NRLE_CALL`) that triggers the type-specific handler, and a _completion entry_ (`NRLE_VALID | NRLE_REAP_ID_RECORD`) that updates `nr_completed_id` when processed. Sub-object entries (such as a volume's object map during volume deletion) are inserted at the head so they are processed before their parent.
+When an object is added to the Reaper, two entries are appended at the tail: a _call entry_ (`NRLE_VALID | NRLE_CALL`) that triggers the type-specific handler, and a _completion entry_ (`NRLE_VALID | NRLE_REAP_ID_RECORD`) that updates `nr_completed_id` when processed. For a volume, the completion entry also has `NRLE_CALL | NRLE_COMPLETION` set, which calls the volume's handler a final time to free the superblock. For snapshot cleanup, both entries also have `NRLE_CLEANUP` set.
+
+A handler can queue further objects, such as a volume's object map or a B-Tree that the handler deletes. These sub-objects get a single call entry at the head of the list, so they are processed after the handler that queued them finishes and before its completion entry.
 
 ## Volume Deletion Phases
 
@@ -143,7 +146,7 @@ typedef struct apfs_reap_state {
 
 ### Phase 1: APFS_REAP_PHASE_SNAPSHOTS
 
-All snapshots belonging to the volume are reaped. The Reaper iterates through each snapshot's extent reference tree, freeing physical extents. Progress is tracked by `cur_snap_xid`. Each snapshot's extentref tree is then deleted, exactly as in normal [snapshot deletion](/post/2022/12/28/APFS-Snapshot-Metadata).
+All snapshots belonging to the volume are reaped, oldest first. For each one, the Reaper walks the extent reference tree, frees the physical extents recorded there, and deletes the tree, followed by the snapshot's file extent and per-file key rotation trees (if any) and its copy of the volume superblock. `cur_snap_xid` records the snapshot being processed and `last_pbn` the position in its extent reference tree. Unlike normal [snapshot deletion](/post/2022/12/28/APFS-Snapshot-Metadata), nothing is merged into a neighboring snapshot, because the whole volume is going away. When no snapshots remain, the snapshot metadata tree is deleted.
 
 ### Phase 2: APFS_REAP_PHASE_ACTIVE_FS
 
@@ -151,7 +154,7 @@ After all snapshots are gone, the active file system's extents are freed. The Re
 
 ### Phase 3: APFS_REAP_PHASE_DESTROY_OMAP
 
-The volume's [Object Map](/post/2022/12/12/APFS-OMAP) is destroyed. This is added to the Reaper as a sub-object, using its own state tracking (`omap_reap_state_t`). After the OMAP is fully reaped, crypto state, key caches, and the volume's superblock metadata are cleared.
+The volume's [Object Map](/post/2022/12/12/APFS-OMAP) is queued for destruction as a sub-object of the Reaper, with its own state tracking (`omap_reap_state_t`). The object map is not reaped yet. In the same transaction, the Reaper destroys the volume's metadata encryption state, drops its cached keys, and sets the object map, root tree, extent reference tree, snapshot metadata tree, and related identifiers in the volume superblock to zero. The object map itself is processed after this phase ends.
 
 ```cpp
 typedef struct omap_reap_state {
@@ -163,15 +166,34 @@ typedef struct omap_reap_state {
 - `omr_phase`: Current phase (`OMAP_REAP_PHASE_MAP_TREE` = 1, `OMAP_REAP_PHASE_SNAPSHOT_TREE` = 2)
 - `omr_ok`: The last freed key, used to resume iteration after a transaction boundary
 
+When a reap list entry has `NRLE_CLEANUP` set, the object map is not being destroyed. It is being cleaned after a snapshot deletion or revert, and the state buffer holds a different structure:
+
+```cpp
+typedef struct omap_cleanup_state {
+    uint32_t omc_cleaning; // 0x00
+    uint32_t omc_omsflags; // 0x04
+    xid_t omc_sxidprev;    // 0x08
+    xid_t omc_sxidstart;   // 0x10
+    xid_t omc_sxidend;     // 0x18
+    xid_t omc_sxidnext;    // 0x20
+    omap_key_t omc_curkey; // 0x28
+} omap_cleanup_state_t;    // 0x38
+```
+- `omc_cleaning`: Nonzero when the rest of the structure is valid
+- `omc_omsflags`: The flags of the snapshots being removed
+- `omc_sxidprev`, `omc_sxidnext`: The transaction identifiers of the snapshots before and after the range, or 0 and `0xFFFFFFFFFFFFFFFF` respectively if there is none
+- `omc_sxidstart`, `omc_sxidend`: The range of snapshots being removed
+- `omc_curkey`: The object map key where cleanup resumes
+
 ### Phase 4: APFS_REAP_PHASE_DONE
 
-All volume structures have been freed. The reap operation is complete.
+The volume's own handler is finished, but the deletion is not. The Reaper next processes the queued object map, which frees the blocks of every virtual object it maps, including the nodes of the file system tree. It then frees the nodes of the B-Trees that were queued in the earlier phases. Last, the completion entry frees the volume superblock and updates `nr_completed_id`.
 
 ## Crash Recovery
 
 The Reaper's design guarantees crash-safe resumption. If the system crashes mid-reap:
 
-1. The Reaper's ephemeral object is restored from the checkpoint. Since `nr_oid` is nonzero and `NR_CONTINUE` is set in `nr_flags`, the Reaper knows to resume.
+1. The Reaper's ephemeral object is restored from the checkpoint. A nonzero `nr_oid` tells the Reaper that an object was in progress, and `NR_CONTINUE` in `nr_flags` tells it that the saved state in `nr_state_buffer` is valid.
 2. On the next mount, the Reaper thread starts and enters a transaction.
 3. Since `nr_oid` is already set, it skips entry dequeue and goes directly to handler dispatch.
 4. The handler reads its saved state from `nr_state_buffer` and resumes where it left off.
@@ -182,9 +204,10 @@ This ensures that even multi-transaction deletions spanning many checkpoints wil
 
 The Reaper is forensically significant because:
 
-- **Partially reaped volumes** may still contain recoverable data. The `phase` field in the reap state indicates how far deletion has progressed. Data in phases not yet reached may be fully intact.
-- **The reap list** reveals which objects are pending deletion. A volume that appears missing from the container's `nx_fs_oid` array may still exist in the Reaper's queue.
-- **The `nr_completed_id` and `nr_next_reap_id` fields** provide a history of how many reap operations have occurred, giving insight into container activity.
+- **Partially reaped volumes** may still contain recoverable data. Check `nr_type` first, because it determines how to read `nr_state_buffer`. If it is the volume (`OBJECT_TYPE_FS`), the `phase` field shows how far deletion has progressed. If it is an object map (`OBJECT_TYPE_OMAP`) whose `nr_fs_oid` is the volume and `NRLE_CLEANUP` is not set in `nr_nrle_flags`, the volume's own phases are over. What remains is the object map, the objects it maps, the B-Trees that the earlier phases queued (such as the extent reference and snapshot metadata trees), and the volume superblock. Compare only the lower 16 bits of `nr_type`, because the field also holds the storage flags: the type of an object map is recorded as `0x4000000B`.
+- **Deletion order** favors names over content. The Reaper frees file extents first and never walks the file system tree; the tree's nodes are freed only when the object map is reaped at the end. Inode and directory records can therefore remain readable after the file extents have been freed. Once phase 3 has run, the current volume superblock no longer points to its trees, so an older copy of the superblock is needed to find them, and on an encrypted volume the keys are needed as well.
+- **The reap list** reveals which objects are pending deletion. A deleted volume's slot in `nx_fs_oid` is zeroed in the same transaction that queues it, but its identifier is still in the queue. The completion entry keeps it in `nrle_oid` (with `nrle_fs_oid` set to zero) until the whole deletion has finished; `nr_oid` holds it only while the volume's own handler is running.
+- **The `nr_completed_id` and `nr_next_reap_id` fields** show how many top-level reap operations have been completed and queued. Sub-objects are not counted.
 - **Free queue entries** from reaper-freed blocks retain their transaction identifiers, indicating when deletion occurred.
 
 ## Conclusion

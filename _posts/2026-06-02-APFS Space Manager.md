@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 9
 categories: [file-systems, apfs]
 tags: [apfs, space-manager, allocation]
-last_modified_at: 2026-06-15
+last_modified_at: 2026-12-22
 ---
 
 In our [earlier post on Containers](/post/2022/12/05/APFS-Containers), we introduced the Space Manager as the subsystem responsible for tracking which blocks are in use across all storage tiers and for allocating and freeing blocks on behalf of volumes. That post promised more detail in the future. Today we deliver on that promise by examining the Space Manager's on-disk structures, including its hierarchical chunk tracking system, free queues, internal pool, and allocation zones.
@@ -33,7 +33,11 @@ typedef struct chunk_info {
 - `ci_free_count`: The number of free blocks in this chunk. As with `ci_block_count`, the count is the lower 20 bits (`CI_COUNT_MASK`) and the upper 12 bits (`CI_COUNT_RESERVED_MASK`) are reserved and zero on disk.
 - `ci_bitmap_addr`: The physical address of the allocation bitmap for this chunk, or zero if no bitmap has been allocated
 
-The allocator does track two per-chunk markers, one for chunks reserved to the metazone (pinned-to-main) and one for chunks currently assigned to an allocation zone, but these are runtime in-memory bookkeeping. They have no on-disk representation in `chunk_info_t` and never appear in the count fields.
+Each bitmap is exactly one block with no object header, so a chunk covers `8 * block_size` blocks (128 MiB with 4 KiB blocks). A set bit means the block is allocated, and bits are numbered from the least significant bit of each byte. When `ci_bitmap_addr` is zero, every block in the chunk is free.
+
+To find the bit for a physical block address, divide the address by `sm_blocks_per_chunk`: the quotient is the chunk number and the remainder is the bit number. Dividing the chunk number by `sm_chunks_per_cib` gives the CIB and the entry within it. If CABs are present, dividing the CIB number by `sm_cibs_per_cab` gives the CAB and the entry within that. Both structures are described in the next section.
+
+Nothing in `chunk_info_t` records whether a chunk belongs to the metazone or to an allocation zone. Metazone membership follows from the chunk's address, and the chunks assigned to allocation zones are recorded in `sm_datazone` (both are described below).
 
 ## Chunk Info Blocks and Chunk Address Blocks
 
@@ -52,7 +56,7 @@ typedef struct chunk_info_block {
 - `cib_chunk_info_count`: The number of chunk info entries in this block
 - `cib_chunk_info`: A variable-length array of chunk info structures
 
-For large containers where the number of CIBs exceeds what can be stored directly in the Space Manager, a second level of indirection is used: _Chunk Address Blocks_ (CABs).
+For large containers, where the CIB addresses would not fit in a single CAB (`sm_cibs_per_cab`), a second level of indirection is used: _Chunk Address Blocks_ (CABs). With 4 KiB blocks, a CAB holds 507 addresses and the extra level appears at about 7.8 TiB.
 
 ```cpp
 typedef struct cib_addr_block {
@@ -93,10 +97,10 @@ typedef struct spaceman_free_queue {
     uint64_t sfq_reserved;        // 0x20
 } spaceman_free_queue_t;          // 0x28
 ```
-- `sfq_count`: The number of entries in this free queue
+- `sfq_count`: The total number of blocks held in this free queue (not the number of entries)
 - `sfq_tree_oid`: The object identifier of the B-Tree that stores the entries, or zero if not yet created
-- `sfq_oldest_xid`: The oldest transaction identifier among all entries
-- `sfq_tree_node_limit`: When the B-Tree node count exceeds this limit, the queue is drained more aggressively
+- `sfq_oldest_xid`: The oldest transaction identifier among all entries. It keeps its last value when the queue becomes empty, so check `sfq_count` first
+- `sfq_tree_node_limit`: The intended maximum node count of the B-Tree. Draining starts when the tree passes three quarters of this limit and continues until it is down to half
 
 ### Free Queue Entries
 
@@ -113,9 +117,13 @@ The value is a `uint64_t` block count. Single-block extents store a zero-length 
 
 When inserting entries, the implementation coalesces adjacent extents that share the same transaction identifier, reducing B-Tree size and improving drain efficiency.
 
+### When Blocks Are Released
+
+While an extent is in a free queue, its bits in the chunk bitmap are still set and its blocks are not included in `sm_free_count`. The extent is released only after the transaction that freed it is part of a durable checkpoint, and normally a few transactions later than that. At that point the bits are cleared and, on storage that supports it, the blocks are trimmed. A tool that lists free space from the bitmaps alone will therefore miss the most recently freed blocks, which are also the ones most likely to still hold their old contents.
+
 ## Internal Pool
 
-The _Internal Pool_ (IP) is a dedicated set of blocks used for allocating B-Tree nodes and other metadata structures. It provides a reserved area that guarantees metadata allocations can succeed even when the container is nearly full. The IP has its own allocation bitmaps, separate from the per-chunk bitmaps used for data.
+The _Internal Pool_ (IP) is a dedicated set of blocks that holds the Space Manager's own physical structures: CABs, CIBs, and the per-chunk allocation bitmaps. These structures are copied to a new block the first time a transaction changes them, so they need a source of free blocks that does not depend on the bitmaps being updated. The pool contains three times as many blocks as there are chunks, CIBs, and CABs combined, and it is tracked by its own bitmaps, separate from the per-chunk bitmaps. B-Tree nodes and other metadata objects are not allocated from the internal pool; they come from the main device's chunks, normally from the metazone described below.
 
 Key fields in `spaceman_phys_t`:
 - `sm_ip_base`: The physical base address of the internal pool blocks
@@ -123,13 +131,13 @@ Key fields in `spaceman_phys_t`:
 - `sm_ip_bm_base`: The physical base address of the IP bitmap blocks
 - `sm_ip_bm_block_count`: The number of IP bitmap blocks (bit 31 is a fragmentation flag)
 - `sm_ip_bm_size_in_blocks`: The number of bitmap blocks needed to cover the pool
-- `sm_ip_bm_tx_multiplier`: The number of bitmaps per transaction (at least 4)
+- `sm_ip_bm_tx_multiplier`: How many block slots are set aside for each IP bitmap (16 by default, at least 4). A changed bitmap is written to a free slot, so `sm_ip_bm_block_count` is normally this value times `sm_ip_bm_size_in_blocks`
 
-When the fragmentation flag is set (bit 63 of `sm_ip_block_count` or bit 31 of `sm_ip_bm_block_count`), the pool blocks or bitmaps are not contiguous. Their physical addresses must be looked up through a _Metadata Fragmented Extent List Tree_ rather than computed from the base address.
+When the fragmentation flag is set (bit 63 of `sm_ip_block_count` or bit 31 of `sm_ip_bm_block_count`), the pool blocks or bitmaps are not contiguous. In that case the base field holds the physical object identifier of a _Metadata Fragmented Extent List Tree_ instead of a block address. Its keys are `uint64_t` logical block indexes and its values are `prange_t` physical ranges. To translate an index, find the entry with the largest key that is not greater than the index.
 
 ## Allocation Zones
 
-APFS uses _allocation zones_ to group related allocations together on disk, reducing fragmentation and improving sequential read performance. Each device has up to 8 allocation zones (`SM_DATAZONE_ALLOCZONE_COUNT`), with zone IDs 1 through 4 corresponding to minimum allocation sizes in blocks.
+APFS uses _allocation zones_ to keep small file data allocations from breaking up large runs of free space. A zone is one chunk set aside for data allocations of one exact size: zone 1 serves single-block requests, zone 2 two-block requests, and so on up to four blocks. Larger data allocations avoid these chunks while other space is available. The on-disk structure has 8 slots per device (`SM_DATAZONE_ALLOCZONE_COUNT`), but only four are used, and only for the main device. Current versions of APFS maintain the zones only on solid-state storage. Identify a slot by its `saz_zone_id`, not by its position in the array.
 
 ```cpp
 typedef struct spaceman_allocation_zone_info_phys {
@@ -142,8 +150,8 @@ typedef struct spaceman_allocation_zone_info_phys {
 ```
 - `saz_current_boundaries`: The current start and end block addresses of this zone
 - `saz_previous_boundaries`: A circular buffer of the 7 most recent previous chunk assignments
-- `saz_zone_id`: The allocation size class (1-4 blocks, or 0 for unused)
-- `saz_previous_boundary_index`: Index into the circular buffer for the next rotation
+- `saz_zone_id`: The allocation size this zone serves, in blocks (1-4), or 0 if the slot is unused
+- `saz_previous_boundary_index`: Index of the oldest entry in the circular buffer, which is the next one to be replaced
 
 Each allocation zone boundary is a simple range:
 
@@ -154,18 +162,20 @@ typedef struct spaceman_allocation_zone_boundaries {
 } spaceman_allocation_zone_boundaries_t;
 ```
 
-When an allocation zone's current chunk becomes full, the allocator scans for a new chunk with sufficient free space, rotates the old boundaries into the circular buffer, and updates the current boundaries. Which chunk is currently assigned to a zone is tracked by a runtime in-memory allocation-zone marker with no on-disk representation; the persistent zone state lives in `saz_current_boundaries` and `saz_previous_boundaries`.
+A zone moves when its current chunk has no free run long enough for the size it serves. The allocator first tries to return to one of the zone's previous chunks, and otherwise picks a new one. In macOS 26 the new chunk is the one with the most free blocks. The allocator was rewritten for macOS 27 and now favors chunks that are already partly used, taking a completely free chunk only as a last resort. The boundaries always cover one whole chunk. The old boundaries are added to the history, normally in place of the oldest entry. If the new chunk was already in the history, its entry is dropped instead. Unused entries have a `saz_zone_end` of zero.
 
 ## Metazone
 
-The _metazone_ is a contiguous region at the beginning of each device reserved exclusively for metadata allocation. Data allocations must not use metazone blocks. This separation ensures that metadata structures (B-Tree nodes, Space Manager bitmaps) are clustered together near the start of the device for efficient access.
+The _metazone_ is a contiguous region at the beginning of the main device that the allocator prefers for metadata such as B-Tree nodes and object maps. The first half is used for encrypted metadata and the second half for unencrypted metadata. File data is normally kept out of it, but the separation is a preference and not a guarantee: when the allocator cannot find space for data elsewhere, it searches the metazone as well. Finding file content inside the metazone is therefore possible, particularly on a container that has been nearly full. Containers whose backing store is sparse, such as a sparse disk image, have no metazone. On internal rotating disks, the last 1/16 of the metazone (at most 128 MiB) is set aside for object maps.
 
 The metazone size scales with device capacity:
-- Devices smaller than approximately 6 GB have no metazone
-- Devices smaller than 16 GB use a 512 MB metazone
-- Larger devices use a tiered formula that allocates progressively smaller fractions as device size increases, capped at one-quarter of the total device size
+- Devices smaller than 6 GiB have no metazone
+- Devices smaller than 16 GiB use a 512 MiB metazone
+- Larger devices use the sum of 1/32 of the first 64 GiB, 1/40 of the next 64 GiB, 1/128 of the next 128 GiB, and 1/160 of the rest
 
-Metazone membership is a contiguous region derived from device geometry, not a per-chunk on-disk flag. At runtime the allocator marks chunks reserved to the metazone as pinned-to-main and excludes them from data allocation zones, but that marker is in-memory state with no on-disk representation in `chunk_info_t`.
+These figures are for 4 KiB blocks. For larger blocks, multiply the 6 GiB limit and the resulting metazone size by `block_size / 4096`. The result is never more than one quarter of the device and is rounded down to whole blocks. A 1 TiB container with 4 KiB blocks, for example, has a metazone of about 9.4 GiB.
+
+Metazone membership is derived from the device geometry. It is not recorded in `chunk_info_t` or anywhere else on disk, so a parser has to compute the boundary from the container size.
 
 ## spaceman_phys_t
 
@@ -201,7 +211,16 @@ typedef struct spaceman_phys {
 } spaceman_phys_t;
 ```
 
-The structure is followed by variable-length arrays: IP bitmap XID arrays, IP bitmap offset arrays, IP bitmap free-next arrays, and CIB/CAB address arrays for each device. The total on-disk size must fit within one block.
+The structure is followed by variable-length arrays, located by the byte offsets in the fixed fields:
+
+- `sm_ip_bm_xid_offset`: The transaction identifier of each current IP bitmap
+- `sm_ip_bitmap_offset`: The index of the block that holds each current IP bitmap
+- `sm_ip_bm_free_next_offset`: The free list of IP bitmap blocks
+- `sm_addr_offset` (in each device structure): The CIB or CAB addresses of that device
+
+The object is not limited to one block. Its size is rounded up to a whole number of blocks, and with 4 KiB blocks it needs a second block once a container reaches roughly 2.8 TiB. Always use the size recorded in the object's [checkpoint mapping](/post/2022/12/07/APFS-Checkpoint-Maps) (`cpm_size`) when reading it, or the end of the address array may be lost.
+
+Bit 0 of `sm_flags` indicates that `sm_version`, `sm_struct_size`, and `sm_datazone` are present. In Space Managers written by older versions of APFS the bit is clear and the arrays begin at offset 0x150, where `sm_version` would otherwise be, so always locate the arrays through the offset fields.
 
 Each device is described by a `spaceman_device_t`:
 
@@ -230,8 +249,8 @@ The Space Manager is particularly valuable for forensic analysis:
 
 - **Free queue entries** identify blocks that were recently freed but may still contain recoverable data. The transaction identifier on each entry indicates when the block was freed.
 - **Allocation bitmaps** reveal which blocks are currently in use versus free, which can be cross-referenced against file extent records to find orphaned data.
-- **Chunk info transaction identifiers** (`ci_xid`) indicate when each chunk's allocation state last changed, providing a coarse timeline of write activity across the disk.
-- **Allocation zones** reveal where the file system tends to place related data, which can help reconstruct file system activity patterns.
+- **Chunk info transaction identifiers** (`ci_xid`) indicate when each chunk's allocation state last changed, providing a coarse timeline of write activity across the disk. Resizing the container rebuilds this information, so no value is older than the last resize.
+- **Allocation zones** show which chunks recently received small (one to four block) data allocations. The previous boundaries extend that history by up to seven chunks per size.
 
 ## Conclusion
 

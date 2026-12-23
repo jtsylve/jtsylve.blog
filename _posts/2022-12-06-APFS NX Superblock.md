@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 4
 categories: [file-systems, apfs]
 tags: [apfs, nx-superblock, containers]
-last_modified_at: 2026-06-15
+last_modified_at: 2026-12-22
 ---
 
 The _NX Superblock Object_ is a key component of APFS. It stores key information about the Container, such as the block size, total number of blocks, supported features, and the object IDs of various trees and other structures used to track and maintain other objects. The on-disk `nx_superblock_t` structure is used as the root source of information to locate all other objects in the checkpoint.  In this post, we will go into detail about this structure as well as discuss methodology that can be used to locate them on-disk.
@@ -55,20 +55,20 @@ typedef struct nx_superblock {
     oid_t nx_fs_oid[NX_MAX_FILE_SYSTEMS];           // 0xB8
     uint64_t nx_counters[NX_NUM_COUNTERS];          // 0x3D8
     prange_t nx_blocked_out_prange;                 // 0x4D8
-    oid_t nx_evict_mapping_tree_oid;                // 0x5D8
-    uint64_t nx_flags;                              // 0x5E0
-    paddr_t nx_efi_jumpstart;                       // 0x5E8
-    uuid_t nx_fusion_uuid;                          // 0x5F8
-    prange_t nx_keylocker;                          // 0x608
-    uint64_t nx_ephemeral_info[NX_EPH_INFO_COUNT];  // 0x618
-    oid_t nx_test_oid;                              // 0x638
-    oid_t nx_fusion_mt_oid;                         // 0x640
-    oid_t nx_fusion_wbc_oid;                        // 0x648
-    prange_t nx_fusion_wbc;                         // 0x650
-    uint64_t nx_newest_mounted_version;             // 0x660
-    prange_t nx_mkb_locker;                         // 0x668
-    xid_t nx_xp_pending_xid;                        // 0x678
-} nx_superblock_t;                                  // 0x680
+    oid_t nx_evict_mapping_tree_oid;                // 0x4E8
+    uint64_t nx_flags;                              // 0x4F0
+    paddr_t nx_efi_jumpstart;                       // 0x4F8
+    uuid_t nx_fusion_uuid;                          // 0x500
+    prange_t nx_keylocker;                          // 0x510
+    uint64_t nx_ephemeral_info[NX_EPH_INFO_COUNT];  // 0x520
+    oid_t nx_test_oid;                              // 0x540
+    oid_t nx_fusion_mt_oid;                         // 0x548
+    oid_t nx_fusion_wbc_oid;                        // 0x550
+    prange_t nx_fusion_wbc;                         // 0x558
+    uint64_t nx_newest_mounted_version;             // 0x568
+    prange_t nx_mkb_locker;                         // 0x570
+    xid_t nx_xp_pending_xid;                        // 0x580
+} nx_superblock_t;                                  // 0x588
 ```
 
 ### prange_t
@@ -88,7 +88,8 @@ typedef struct nx_superblock {
 - `nx_block_count`: The total number of blocks in the container
 - `nx_features`: A bit-field of optional features supported by the container
 - `nx_readonly_compatible_features`: A bit-field of optional _read-only_ features supported by the container
-- `nx_incompatible_features`: A bit-field of backwards-incompatible features that are in use
+- `nx_incompatible_features`: A bit-field of backwards-incompatible features that are in use. `0x2` (APFS version 2) is set on current containers, and `0x100` marks a Fusion container. Recent versions of the macOS driver refuse to mount a container with any bit other than `0x2` set, including Fusion containers.
+- `nx_uuid`: The universally unique identifier of the container
 - `nx_next_oid`: The next object identifier that will be used by a new _virtual_ or _ephemeral_ object
 - `nx_next_xid`: The next transaction identifier that will be used
 - `nx_xp_desc_blocks`: Encodes the number of blocks in the _Checkpoint Descriptor Area_
@@ -110,8 +111,8 @@ typedef struct nx_superblock {
 - `nx_counters`: An array of performance counters
 - `nx_blocked_out_prange`: A physical range of blocks where space will not be allocated (used when shrinking a partition)
 - `nx_evict_mapping_tree_oid`: The physical object identifier of a tree used to keep track of objects that must be moved out of blocked-out storage. (used when shrinking a partition)
-- `nx_flags`: Miscellaneous container flags
-- `nx_efi_jumpstart`: The physical block address of the EFI boot information object.
+- `nx_flags`: Miscellaneous container flags. `0x2` marks a cleanly unmounted container (recent drivers honor this flag but do not set it), and `0x4` (`NX_CRYPTO_SW`) indicates that software encryption is used
+- `nx_efi_jumpstart`: The physical block address of the EFI boot information object, or zero if the container has no embedded EFI driver
 - `nx_fusion_uuid`: The universally unique identifier of the container's Fusion set, or zero for non-Fusion containers
 - `nx_keylocker`: The location of the container's keybag.
 - `nx_ephemeral_info`: An array of fields used in the management of ephemeral data
@@ -121,7 +122,7 @@ typedef struct nx_superblock {
 - `nx_fusion_wbc`: The blocks used for the Fusion _write-back cache area_, or zero for non-Fusion drives
 - `nx_newest_mounted_version`: The highest APFS implementation version that has ever mounted this container (encoded as packed decimal: `major * 10^12 + minor * 10^9 + patch * 10^6 + micro * 10^3 + build`)
 - `nx_mkb_locker`: The blocks used for the media key bag locker
-- `nx_xp_pending_xid`: The starting transaction identifier for temporary checkpoints during a multi-transaction upgrade, or zero when no upgrade is in progress
+- `nx_xp_pending_xid`: The first transaction identifier that belongs to a _temporary checkpoint_, or zero when temporary checkpoints are not in use (see below)
 
 
 
@@ -173,7 +174,17 @@ Similarly, `nx_xp_data_index` and `nx_xp_data_len` define the valid window in th
 
 When validating a candidate superblock during the full scan, an important consistency check is that the superblock's self-reported position (computed from its `nx_xp_desc_index` and `nx_xp_desc_len`) matches the index at which it was actually found. A mismatch indicates corruption or a partially-written checkpoint. Additionally, `nx_xp_desc_len` must not exceed the number of unscanned blocks remaining in the descriptor area.
 
-For forensic analysis, the ring buffer nature of checkpoint areas means that older checkpoints are progressively overwritten by newer ones. The number of recoverable historical states depends on the size of the descriptor area (typically 8 to 4096 blocks) and how many blocks each checkpoint consumes.
+For forensic analysis, the ring buffer nature of checkpoint areas means that older checkpoints are progressively overwritten by newer ones. The number of recoverable historical states depends on the size of the descriptor area (it must be between 8 and 4096 blocks) and how many blocks each checkpoint consumes. Both checkpoint areas are sized to hold at least four checkpoints of the largest expected size, and typical checkpoints are smaller than that, so more than four are often present.
+
+### What Block Zero Can and Cannot Tell You
+
+In the block-zero copy, `nx_xp_desc_index`, `nx_xp_desc_len`, `nx_xp_data_index`, and `nx_xp_data_len` may all be zero. This can happen when a container was mounted for writing after an unclean unmount and was still in use when it was imaged. It only means that block zero does not identify a checkpoint. In a superblock from the descriptor area, both lengths must be at least 2 and smaller than the size of their area.
+
+A superblock from the descriptor area is only accepted if it agrees with block zero on `nx_uuid`, `nx_fusion_uuid`, `nx_block_size`, `nx_block_count`, and the base and block count of both checkpoint areas. This prevents leftovers of an earlier format from being mistaken for valid checkpoints. It also means that checkpoints from before a container was resized are not considered by the driver, although they may still be of interest to an examiner.
+
+### Temporary Checkpoints
+
+While _temporary checkpoints_ are enabled, `nx_xp_pending_xid` holds the first temporary transaction identifier. Each temporary checkpoint writes its mapping blocks and ephemeral objects to the checkpoint areas as usual, but the block where its superblock belongs is filled with zeros, and the superblock is written only to block zero. A normal scan of the descriptor area therefore finds the last regular checkpoint, while block zero describes a newer, temporary state. If `nx_xp_pending_xid` is nonzero in block zero, examine both. When the temporary state is made permanent, its superblock is written to the descriptor area with this field cleared, and block zero is then rewritten.
 
 ## Conclusion
 

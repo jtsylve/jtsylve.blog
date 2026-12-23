@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 12
 categories: [file-systems, apfs]
 tags: [apfs, volumes, superblock]
-last_modified_at: 2026-06-15
+last_modified_at: 2026-12-22
 ---
 
 The _Volume Superblock_ is a data structure containing key information about an individual APFS volume. This post covers locating the Volume Superblock on disk and describes the on-disk format’s fields.
@@ -99,7 +99,7 @@ typedef struct apfs_superblock {
 - `apfs_magic`: Magic value (always `APFS_MAGIC`)
 - `apfs_fs_index`: The index of the object identifier for this volume's file system in the container's array of file systems
 - `apfs_features`: A bit-field of the optional features being used by this volume
-- `apfs_readonly_compatible_features`: A bit-field of the read-only compatible features being used by this volume. Currently defined: APFS_ROCOMPAT_PFK_UPGRADE (0x02), APFS_ROCOMPAT_CLONE_MAPPING (0x04), and APFS_ROCOMPAT_ATTRIBUTION_TAGS (0x08); a volume with any unsupported bit set must be mounted read-only.
+- `apfs_readonly_compatible_features`: A bit-field of the read-only compatible features being used by this volume. Currently defined: 0x02 (the volume keeps a count of subdirectories in each directory's `INO_EXT_TYPE_NLINK` extended field and does not use a PFKUR tree), `APFS_ROCOMPAT_CLONE_MAPPING` (0x04), and `APFS_ROCOMPAT_ATTRIBUTION_TAGS` (0x08). APFS 3288 (macOS 27.2) also accepts 0x20, whose purpose is not known. A volume with any unsupported bit set must be mounted read-only.
 - `apfs_incompatible_features`: A bit-field of the backward-incompatible features being used by this volume
 - `apfs_unmount_time`: The time that this volume was last unmounted
 - `apfs_fs_reserve_block_count`: The number of blocks that have been reserved for this volume to allocate
@@ -144,17 +144,17 @@ typedef struct apfs_superblock {
 - `apfs_pfkur_tree_type`: The type of the per-file key upgrade rotation tree
 - `apfs_pfkur_tree_oid`: The physical object identifier of the PFKUR tree (tracks background key re-encryption progress)
 - `apfs_doc_id_index_xid`: Transaction identifier of the document identifier index (validated at mount)
-- `apfs_doc_id_index_flags`: Document identifier index flags (bit 1 = needs rebuild)
+- `apfs_doc_id_index_flags`: Document identifier index flags (0x1 = being built, 0x2 = needs rebuild, 0x4 = current tree is being deleted, 0x8 = previous tree is being deleted, 0x10 = tree is created on first use)
 - `apfs_doc_id_tree_type`: The type of the document identifier tree
 - `apfs_doc_id_tree_oid`: The object identifier of the document identifier tree
-- `apfs_doc_id_tree_snap_oid`: The object identifier of the document identifier snapshot tree
-- `apfs_doc_id_fixup_cursor`: Progress cursor for document ID fixup operations
-- `apfs_secondary_fsroot_tree_oid`: The object identifier of the secondary file-system root tree (used with `APFS_INCOMPAT_SECONDARY_FSROOT`)
+- `apfs_doc_id_tree_snap_oid`: The virtual object identifier of the previous document identifier tree, kept while a stale tree is being replaced and then deleted (the kernel calls this field `prev_doc_id_tree_oid`)
+- `apfs_doc_id_fixup_cursor`: The last object identifier processed by an unfinished rebuild of the document identifier tree
+- `apfs_secondary_fsroot_tree_oid`: The virtual object identifier of the secondary file-system root tree (used with `APFS_INCOMPAT_SECONDARY_FSROOT`)
 - `apfs_secondary_fsroot_tree_type`: The type of the secondary root tree
-- `apfs_clonegroup_flags`: Clone group configuration flags (bit 0 enables clone group tracking)
+- `apfs_clonegroup_flags`: Clone group flags (0x1 = clone group tracking is enabled, 0x2 = the clone group fixup has been marked as done; the fixup does not add existing files to clone groups)
 - `apfs_clonegroup_tree_oid`: The object identifier of the clone group tree
-- `apfs_clonegroup_create_xid`: The transaction identifier of the last volume superblock modification (set at creation, updated each time the superblock is dirtied)
-- `apfs_fixup_flags`: Fixup flags for the volume (purgeable-record and clone-group fixup state)
+- `apfs_clonegroup_create_xid`: The transaction identifier of the last volume superblock modification by an implementation that maintains the fixup flags. If it differs from the transaction identifier in the superblock's object header, `apfs_fixup_flags` is considered stale
+- `apfs_fixup_flags`: Fixups that have been completed on this volume; a set bit means done (0x1 = expanded records, 0x4 = purgeable records reflect attribution tags, 0x8 = clone groups)
 - `apfs_clonegroup_next_id`: The next clone group identifier to assign (initialized to 1024)
 
 #### Optional Feature Flags
@@ -186,8 +186,9 @@ APFS_INCOMPAT_INCOMPLETE_RESTORE | 0x00000010 | A volume restore did not complet
 APFS_INCOMPAT_SEALED_VOLUME | 0x00000020 | The volume is sealed and cannot be modified unless the seal is broken
 APFS_INCOMPAT_PFK_UPGRADE_ROTATION | 0x00000040 | The volume supports per-file key upgrade/rotation (has a PFKUR tree)
 APFS_INCOMPAT_ALLOCATED_UNWRITTEN | 0x00000080 | The volume supports allocated-but-unwritten file extents
-APFS_INCOMPAT_SECONDARY_FSROOT | 0x00000100 | The volume has a secondary file-system root tree
-APFS_INCOMPAT_EXPANDED_RECORDS | 0x00000200 | The volume uses expanded record types (purgeable, tombstone, clone mapping)
+APFS_INCOMPAT_SECONDARY_FSROOT | 0x00000100 | The volume has a secondary file-system root tree and a second volume encryption key. Unless the volume is unencrypted, data stream identifier, crypto state, file extent, and expanded records are stored in that tree instead of the main one (see [File System Trees](/post/2022/12/15/APFS-FSTrees))
+APFS_INCOMPAT_EXPANDED_RECORDS | 0x00000200 | The volume uses expanded record types (purgeable, tombstone, directory statistics, clone mapping)
+_unknown_ | 0x00000400 | Accepted starting with APFS 3277 (macOS 27 beta); purpose not known
 
 #### Volume Flags
 
@@ -198,7 +199,7 @@ Name | Value | Description
 ---- | ----- | -----------
 APFS_FS_UNENCRYPTED | 0x00000001 | The volume is not encrypted
 APFS_FS_SIBLING_MAP_FIXUP_DONE | 0x00000002 | Sibling map fixup has been performed (does not control the fixup itself)
-APFS_FS_PREVIOUSLY_LOCKED | 0x00000004 | The volume was previously locked (encryption was active)
+APFS_FS_RESERVED_4 | 0x00000004 | An inconsistency was detected on this volume (an encryption state record that should exist was missing)
 APFS_FS_ONEKEY | 0x00000008 | Files are encrypted with a single volume encryption key (VEK)
 APFS_FS_SPILLEDOVER | 0x00000010 | The volume's allocation has exceeded its reserved space
 APFS_FS_RUN_SPILLOVER_CLEANER | 0x00000020 | The volume should reclaim blocks beyond its reservation
@@ -206,8 +207,8 @@ APFS_FS_ALWAYS_CHECK_EXTENTREF | 0x00000040 | The extent reference tree must be 
 APFS_FS_SEALED_VOLUME | 0x00000080 | The volume is a sealed read-only system volume (mirrors APFS_INCOMPAT_SEALED_VOLUME)
 APFS_FS_SCALEABLE_PFK | 0x00000100 | Files are encrypted with scalable per-file keys
 APFS_FS_BOOTABLE | 0x00000200 | The volume is marked bootable (set/cleared via a dedicated volume control operation)
-APFS_FS_PENDING_OFFLINE_PURGE_CLEANUP | 0x00000400 | An offline purge was performed; cleanup needed on next mount
-APFS_FS_ATTRIBUTION_TAGS_ENABLED | 0x00000800 | Attribution tag tracking is enabled on this volume
+APFS_FS_PENDING_OFFLINE_PURGE_CLEANUP | 0x00000400 | An [offline purge](/post/2026/12/22/APFS-Purgeable-Files) was performed; cleanup needed on next mount
+APFS_FS_ATTRIBUTION_TAGS_ENABLED | 0x00000800 | [Attribution tag](/post/2026/12/22/APFS-Attribution-Tags) tracking is enabled on this volume
 
 #### Volume Roles
 
@@ -238,9 +239,9 @@ APFS_VOL_ROLE_CACHE | 0x0300 | The volume stores cached data (requires encryptio
 
 #### apfs_modified_by_t
 
-Volume Superblocks store record-keeping information about the tool used to create them in the `apfs_formatted_by` field.  In this case, the id field of the `apfs_modified_by_t` structure will give the name and version number of the userland program used to create the volume.
+Volume Superblocks store record-keeping information about the tool used to create them in the `apfs_formatted_by` field.  In this case, the id field of the `apfs_modified_by_t` structure will give the name of the program that requested the volume, followed in parentheses by a version number. When the volume was created through the kernel, that version is the version of `apfs.kext`, not of the program.
 
-These `apfs_modified_by_t` structures are also used to keep a history of the `apfs.kext` versions used for the last eight times the volume was mounted read/write.  These are stored in the `apfs_modified_by` array field.
+These `apfs_modified_by_t` structures are also used to keep a history of the `apfs.kext` versions that have modified the volume. These are stored in the `apfs_modified_by` array field, most recent first. The kernel updates the list when a read/write volume is unmounted. Each identifier appears only once: if the same version is already in the list, its entry is moved to the front and its timestamp and transaction identifier are replaced. The array therefore records the last eight _distinct_ versions, not the last eight mounts.
 
 
 ```cpp
@@ -260,13 +261,13 @@ typedef struct apfs_modified_by {
 
 ## Document Identifier Tree
 
-APFS tracks files across operations that change their inode numbers (such as atomic safe-saves performed by macOS applications). Each file is assigned a _document identifier_, a stable integer stored in the `INO_EXT_TYPE_DOCUMENT_ID` extended field of its inode. Document identifiers are allocated sequentially from the `apfs_next_doc_id` field of the Volume Superblock, which is initialized to 3 at volume creation.
+APFS tracks files across operations that change their inode numbers (such as atomic safe-saves performed by macOS applications). A file or directory that has the `UF_TRACKED` BSD flag set is assigned a _document identifier_, a stable integer stored in the `INO_EXT_TYPE_DOCUMENT_ID` extended field of its inode. Most files do not have one. Document identifiers are allocated sequentially from the `apfs_next_doc_id` field of the Volume Superblock, which is initialized to 3 at volume creation.
 
-The _Document Identifier Tree_ (`apfs_doc_id_tree_oid`) is a B-Tree that maps document identifiers to their current inode numbers. This allows the system to locate a file by its stable document identifier even after it has been renamed, moved, or replaced through an atomic save operation. The tree is validated and potentially rebuilt at mount time by comparing `apfs_doc_id_index_xid` against the current checkpoint transaction identifier.
+The _Document Identifier Tree_ (`apfs_doc_id_tree_oid`) is a B-Tree that maps document identifiers to their current inode numbers. This allows the system to locate a file by its stable document identifier even after it has been renamed, moved, or replaced through an atomic save operation. The tree is validated and potentially rebuilt at mount time by comparing `apfs_doc_id_index_xid` against the transaction identifier in the Volume Superblock's own object header; a difference means that the volume was modified by an implementation that does not maintain the index.
 
 ## Volume Groups
 
-On modern macOS systems (10.15+), the system uses a _volume group_ consisting of paired System and Data volumes. The system volume is sealed and read-only, while the data volume stores all user-modifiable content. The two are linked by a shared `apfs_volume_group_id` UUID. Firmlinks stitch selected paths from the Data volume into the System volume's namespace, creating a unified directory tree.
+On modern macOS systems (10.15+), the system uses a _volume group_ consisting of paired System and Data volumes. The system volume is sealed and read-only, while the data volume stores all user-modifiable content. The two are linked by a shared `apfs_volume_group_id` UUID. This identifier is normally the Data volume's own `apfs_vol_uuid`, so the Data volume of a group can be recognized by its two UUIDs being equal. Firmlinks stitch selected paths from the Data volume into the System volume's namespace, creating a unified directory tree.
 
 To prevent inode number collisions between paired volumes, the object identifier space is partitioned: Data volumes allocate identifiers starting at `0x10` and must not exceed `0x0FFFFFFF0000000F`, while System volumes allocate from `0x0FFFFFFF00000010` upward. This allows both volumes to share a merged namespace without coordination.
 

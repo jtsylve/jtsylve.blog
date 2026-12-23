@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 5
 categories: [file-systems, apfs]
 tags: [apfs, checkpoints, ephemeral]
-last_modified_at: 2026-06-01
+last_modified_at: 2026-12-22
 ---
 
 In our [last post](/post/2022/12/06/APFS-NX-Superblock), we discussed _NX Superblock Objects_ and how they can be used to locate the _Checkpoint Descriptor Area_ in which they are stored.  Today, we will discuss the other type of objects that are stored in the descriptor area, _Checkpoint Maps_, and how they can be used to find persistent, ephemeral objects on disk. 
@@ -30,7 +30,7 @@ typedef struct checkpoint_mapping {
 - `cpm_subtype`: The (optional) subtype of the mapped object
 - `cpm_size`: The size (in-bytes) of the mapped object
 - `cpm_pad`: _reserved padding_
-- `cpm_fs_oid`: The _virtual_ object identifier of the file system that owns the ephemeral object
+- `cpm_fs_oid`: The _virtual_ object identifier of the file system that owns the ephemeral object, or zero if it belongs to the container itself
 - `cpm_oid`: The _object identifier_ of the mapped object
 - `cpm_paddr`: The physical address of the start of the object
 
@@ -89,23 +89,27 @@ When loading a checkpoint, each mapping block and its entries must be validated 
 - `o_subtype` must be zero
 - `o_xid` must match the checkpoint superblock's `o_xid`
 - `o_oid` must equal the physical block address where the mapping block is stored
-- `cpm_count` must not exceed `(block_size - 40) / 40` (each `checkpoint_mapping_t` is 40 bytes, and the fixed header is 40 bytes)
+- `cpm_count` must be nonzero and must not exceed `(block_size - 40) / 40` (each `checkpoint_mapping_t` is 40 bytes, and the fixed header is 40 bytes)
 - The last mapping block must have `CHECKPOINT_MAP_LAST` set; earlier blocks must not
 
 **Per-entry validation:**
-- `cpm_type` must have `OBJ_EPHEMERAL` (`0x80000000`) set, and the low 16-bit type must be one of: `OBJECT_TYPE_BTREE` (2), `OBJECT_TYPE_BTREE_NODE` (3), `OBJECT_TYPE_SPACEMAN` (5), `OBJECT_TYPE_NX_REAPER` (0x11), or `OBJECT_TYPE_NX_REAP_LIST` (0x12)
-- `cpm_subtype` must not have `OBJ_PHYSICAL` or `OBJ_EPHEMERAL` set, and its low 16 bits must be a valid subtype (zero or one of the recognized B-tree subtypes such as `OBJECT_TYPE_OMAP`, `OBJECT_TYPE_FSTREE`, or `OBJECT_TYPE_SPACEMAN_FREE_QUEUE`)
+- The two storage bits of `cpm_type` must be exactly `OBJ_EPHEMERAL` (`(cpm_type & 0xC0000000) == 0x80000000`), and the low 16-bit type must be one of: `OBJECT_TYPE_BTREE` (2), `OBJECT_TYPE_BTREE_NODE` (3), `OBJECT_TYPE_SPACEMAN` (5), `OBJECT_TYPE_NX_REAPER` (0x11), or `OBJECT_TYPE_NX_REAP_LIST` (0x12)
+- `cpm_subtype` must not have `OBJ_PHYSICAL` or `OBJ_EPHEMERAL` set, and its low 16 bits must be one of: zero, `OBJECT_TYPE_SPACEMAN_FREE_QUEUE` (0x09), `OBJECT_TYPE_OMAP` (0x0B), `OBJECT_TYPE_FSTREE` (0x0E), `OBJECT_TYPE_BLOCKREFTREE` (0x0F), `OBJECT_TYPE_SNAPMETATREE` (0x10), `OBJECT_TYPE_OMAP_SNAPSHOT` (0x13), `OBJECT_TYPE_SECONDARY_FSROOT_TREE` (0x24), or the reserved `OBJECT_TYPE_TEST` (0xFF). Other B-Tree subtypes are not accepted.
 - `cpm_oid` must be nonzero
-- `cpm_paddr` must fall within the checkpoint data area
-- `cpm_size` must be nonzero, block-aligned, and fit within the data area bounds
+- `cpm_paddr` must fall within the part of the checkpoint data area that belongs to this checkpoint: the `nx_xp_data_len` blocks that start at `nx_xp_data_index` (wrapping at the end of the area)
+- `cpm_size` must be nonzero, block-aligned, and fit within that same window
 
-When reading ephemeral objects from the data area, verify each object's checksum and confirm that its `o_type`, `o_subtype`, `o_oid`, and `o_xid` match the corresponding mapping entry. If any ephemeral object is malformed or metadata ranges overlap, the entire checkpoint is invalid; the mount procedure must fall back to an older checkpoint from the descriptor area.
+The ephemeral objects of a checkpoint are stored back to back, in the same order as their mappings. The first one starts at `nx_xp_data_index`, and each `cpm_paddr` must be the block that follows the end of the previous object. Like the descriptor area, the data area is a circular buffer, so an object that is larger than one block can start at the end of the area and continue at its beginning. If the data area is fragmented, an object may also be split between two physical extents. Do not assume that `cpm_size` bytes can always be read contiguously from `cpm_paddr`.
+
+When reading ephemeral objects from the data area, verify each object's checksum, confirm that its `o_type`, `o_subtype`, and `o_oid` match the corresponding mapping entry, and confirm that its `o_xid` equals the `o_xid` of the checkpoint superblock. If any ephemeral object is malformed or metadata ranges overlap, the entire checkpoint is invalid; the mount procedure must fall back to an older checkpoint from the descriptor area.
 
 ## Recovery from Invalid Checkpoints
 
 If a checkpoint's mapping blocks or ephemeral objects fail validation, APFS does not give up. It falls back to scanning the checkpoint descriptor area for an older valid checkpoint with a lower transaction identifier. This is why the descriptor area is a circular buffer: it retains multiple checkpoints, and the mount procedure can walk backward to find one that is fully consistent.
 
 On untrusted storage (external or removable media), additional consistency checks are performed on recently-changed container structures. If these checks also fail, the mount procedure continues scanning backward. This ensures that even after a crash that corrupted the most recent checkpoint, the container can recover to a consistent state.
+
+After falling back, the container continues from the checkpoint that was loaded: the next transaction is numbered one higher than that checkpoint, not one higher than the newest one found on disk. Blocks left over from the abandoned checkpoints can therefore carry the same `xid` values as newer, unrelated transactions. When carving, do not assume that two objects with the same `xid` belong to the same transaction.
 
 ## Conclusion
 

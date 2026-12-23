@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 6
 categories: [file-systems, apfs]
 tags: [apfs, btrees, indexing]
-last_modified_at: 2026-06-15
+last_modified_at: 2026-12-22
 ---
 
 In [yesterday's post](/post/2022/12/07/APFS-Checkpoint-Maps), we discussed Checkpoint Maps, the simple linear-time data structures that APFS uses to manage persistent, ephemeral objects.  Today, we will give a general overview of B-Trees and detail the layout and on-disk structures of B-Tree Nodes.  
@@ -110,12 +110,14 @@ typedef struct btree_node_phys {
 - `btn_level`: The number of child levels below this node
 - `btn_nkeys`: The number of keys stored in this node
 - `btn_table_space`: The location of the table of contents relative to the end of the `btree_node_phys_t` structure
-- `btn_free_space`: The location and size of contiguous free space between the key and value areas
-- `btn_key_free_list`: A linked list that tracks fragmented free space in the _key area_
-- `btn_val_free_list`: A linked list that tracks fragmented free space in the _value area_
+- `btn_free_space`: The location and size of contiguous free space between the key and value areas. The offset is relative to the start of the key area
+- `btn_key_free_list`: A linked list that tracks fragmented free space in the _key area_. `off` is the location of the first free chunk (relative to the start of the key area) and `len` is the total number of free bytes in the list
+- `btn_val_free_list`: A linked list that tracks fragmented free space in the _value area_. `off` is the location of the first free chunk (relative to the end of the value area) and `len` is the total number of free bytes in the list
 - `btn_data`: The node's storage area, holding the table of contents, keys, free space, and values; root nodes also store the trailing `btree_info_t` at the end of this area
 
-The total free space in a node is `btn_free_space.len` (contiguous shared space) + `btn_key_free_list.len` (fragmented key space) + `btn_val_free_list.len` (fragmented value space). When a node has sufficient total free space but lacks contiguous room for an insertion, APFS performs a _compaction_: all keys and values are repacked contiguously, eliminating fragmentation. The free lists use `nloc_t` entries as linked-list nodes (minimum 4 bytes each), threaded through the freed space itself.
+The total free space in a node is `btn_free_space.len` (contiguous shared space) + `btn_key_free_list.len` (fragmented key space) + `btn_val_free_list.len` (fragmented value space). When a node has sufficient total free space but lacks contiguous room for an insertion, APFS performs a _compaction_: all keys and values are repacked contiguously, eliminating fragmentation. The free lists are threaded through the freed space itself: each free chunk begins with an `nloc_t` that holds the offset of the next chunk and the length of this one, and an offset of `0xFFFF` ends the list. Fragments smaller than 4 bytes are too small to be linked, but are still included in the total. In nodes that store `kvloc_t` entries, table of contents space also counts as free if it is not needed once the number of entries is rounded up to a multiple of 8.
+
+Removing an entry does not erase it. Its table of contents entry is removed and its key and value space is added to the free lists, which overwrites only the first four bytes of each. The rest of the old key and value stays in the node until the space is reused or the node is compacted, so remnants of deleted records can often be recovered from the free space of a node.
 
 #### Node Flags
 
@@ -157,6 +159,8 @@ typedef struct kvloc {
 - `k`: Location of the key (relative to the start of the _key area_)
 - `v`: Location of the value (relative to the end of the _value area_)
 
+_NOTE: Check `BTNODE_FIXED_KV_SIZE` for each node, not once per tree. The values of non-leaf nodes always have a fixed size (8 bytes, plus the size of the hash in hashed trees), regardless of `bt_val_size`. A tree with fixed-size keys and variable-size values will therefore have non-leaf nodes that use `kvoff_t` and leaf nodes that use `kvloc_t`._
+
 
 ### Key Area
 
@@ -169,14 +173,14 @@ The area where value data is stored is called the _value area_. For non-root nod
 
 ## Key and Value Alignment
 
-By default, keys and values within B-Tree nodes are aligned to 8-byte boundaries. Padding bytes between entries ensure proper alignment. When the `BTREE_KV_NONALIGNED` flag is set in the B-Tree info, alignment padding is disabled. Forensic tools must account for this padding when calculating the actual offsets of entries; the key/value lengths recorded in the ToC do not include the padding.
+By default, keys and values within B-Tree nodes are aligned to 8-byte boundaries. Padding bytes between entries ensure proper alignment. When the `BTREE_KV_NONALIGNED` flag is set in the B-Tree info, alignment padding is disabled. The offsets in the ToC already point to the first byte of each key and value, so no correction is needed to read them. The padding follows the data and is not included in the lengths recorded in the ToC, which matters when calculating how much space an entry occupies or when looking for unused space.
 
 ## Ghost and Empty-Value Entries
 
 B-Trees that have the `BTREE_ALLOW_GHOSTS` flag support two special entry types:
 
-- **Ghost entries** have a value offset of `0xFFFF`. These are entries with a key but no associated value. They serve as placeholders in the tree structure.
-- **Empty-value entries** use a value offset of `0xFFFE`. The value is treated as absent (`NULL`), but its reported length is `0xFFFE`, distinguishing it from a ghost (whose reported length is zero). These arise during key-only updates, not deletion.
+- **Ghost entries** have a value offset of `0xFFFF`. These are entries with a key but no stored value, and their value length is zero. The absence of a value has a meaning that depends on the tree. In the Space Manager's free queues, which are the trees that use this flag, it means that the freed extent is exactly one block long.
+- **Empty-value entries** use a value offset of `0xFFFE`. The value is treated as absent (`NULL`), but its reported length is `0xFFFE`, distinguishing it from a ghost. Current versions of the driver handle these entries when reading, but do not appear to create them.
 
 When parsing B-Tree nodes, check for these sentinel values before attempting to read value data; treating `0xFFFF` or `0xFFFE` as actual offsets will read garbage.
 
@@ -185,9 +189,12 @@ When parsing B-Tree nodes, check for these sentinel values before attempting to 
 Different B-Tree subtypes use different comparison functions for their keys. This is important because the comparison function determines the sort order and lookup semantics:
 
 - **Object Map trees** (`OMAP`): Compare `ok_oid` first, then `ok_xid`, both as unsigned 64-bit integers.
-- **File System trees** (`FSTREE`): Compare by object ID (lower 60 bits), then by type (upper 4 bits), then by subtype-specific key data (e.g., name hash and name bytes for directory records).
+- **File System trees** (`FSTREE`): Compare by object ID (lower 60 bits), then by type (upper 4 bits), then by type-specific key data (e.g., for directory records, the name hash and then the name on volumes that use hashed keys, or only the name on those that do not).
 - **Space Manager free queues** (`SPACEMAN_FREE_QUEUE`): Compare by `xid` first, then by physical address.
 - **Extent list trees** (`EXTENT_LIST_TREE`): Compare by logical block offset as unsigned 64-bit integers.
+- **Extent reference** and **snapshot metadata trees** (`BLOCKREFTREE`, `SNAPMETATREE`): Compare using the same rules as File System trees.
+- **Object Map snapshot trees** (`OMAP_SNAPSHOT`): Compare by `xid`.
+- **File extent trees** (`FEXT_TREE`, used by sealed volumes): Compare by the file's `private_id` first, then by logical address.
 
 The comparison function determines how lookups traverse the tree, so using the wrong comparison for a given tree subtype will produce incorrect results.
 

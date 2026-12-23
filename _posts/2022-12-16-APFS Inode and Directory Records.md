@@ -5,10 +5,10 @@ series: "APFS Internals"
 series_part: 14
 categories: [file-systems, apfs]
 tags: [apfs, inodes, directories]
-last_modified_at: 2026-06-15
+last_modified_at: 2026-12-22
 ---
 
-Each APFS [_file system entry_](/post/2022/12/15/APFS-FSTrees) has both an _inode_ and _directory record_. The inode record stores metadata such as the entry’s timestamps, ownership, type, and permissions (among others). Directory records store information about where the entry is stored within the file system’s hierarchy. A single inode may be referenced by more than one directory record, meaning the same file or folder may be present at multiple paths in the file system, as is the case with hard links.
+Each APFS [_file system entry_](/post/2022/12/15/APFS-FSTrees) has both an _inode_ and _directory record_. The inode record stores metadata such as the entry’s timestamps, ownership, type, and permissions (among others). Directory records store information about where the entry is stored within the file system’s hierarchy. A single inode may be referenced by more than one directory record, meaning the same file may be present at multiple paths in the file system, as is the case with hard links. (APFS does not support hard links to directories.)
 
 ## Inode Records
 
@@ -71,7 +71,7 @@ typedef struct j_inode_val {
 - `group`: The group identifier of the inode's group
 - `mode`: The file's mode
 - `pad1`: _reserved_
-- `uncompressed_size`: The size of the file without compression
+- `uncompressed_size`: The size of the file without compression. On volumes with the `APFS_INCOMPAT_EXPANDED_RECORDS` flag, the low 32 bits of this field instead hold the number of subdirectories for a directory, and the device identifier for a block- or character-special device.
 - `xfields`: The inode's _extended fields_
 
 #### Inode Flags
@@ -80,14 +80,14 @@ typedef struct j_inode_val {
 Name | Value | Description
 -----|-------|------------
 INODE_IS_APFS_PRIVATE | 0x00000001 | The inode is used internally by an implementation of Apple File System
-INODE_MAINTAIN_DIR_STATS | 0x00000002 | The inode tracks the size of all of its children
+INODE_MAINTAIN_DIR_STATS | 0x00000002 | The inode is counted in a directory statistics record: its own or that of a directory above it. Set on files and directories
 INODE_DIR_STATS_ORIGIN | 0x00000004 | The inode has the `INODE_MAINTAIN_DIR_STATS` flag set explicitly, not due to inheritance
-INODE_PROT_CLASS_EXPLICIT | 0x00000008 | The inode's data protection class was set explicitly when the inode was created
-INODE_WAS_CLONED | 0x00000010 | The inode was created by cloning another inode
+INODE_PROT_CLASS_EXPLICIT | 0x00000008 | The inode's data protection class was set explicitly. On volumes with per-file keys, the flag means that the file has a key of its own (an explicit request for class C does not set it)
+INODE_WAS_CLONED | 0x00000010 | The inode still shares its data stream as the result of a clone. Set on both the source and the clone, and cleared from each file the first time its data is modified
 INODE_WAS_PURGED | 0x00000020 | The inode's extents have been purged (set by background extent remover on purgeable files)
 INODE_HAS_SECURITY_EA | 0x00000040 | The inode has an access control list
-INODE_BEING_TRUNCATED | 0x00000080 | The inode was truncated
-INODE_HAS_FINDER_INFO | 0x00000100 | The inode has a Finder info extended field
+INODE_BEING_TRUNCATED | 0x00000080 | A truncation of the file was started and has not finished; the new size is stored in the `INO_EXT_TYPE_PREV_FSIZE` extended field
+INODE_HAS_FINDER_INFO | 0x00000100 | The inode has a `com.apple.FinderInfo` extended attribute
 INODE_IS_SPARSE | 0x00000200 | The inode has a sparse byte count extended field
 INODE_WAS_EVER_CLONED | 0x00000400 | The inode has been cloned at least once
 INODE_ACTIVE_FILE_TRIMMED | 0x00000800 | The inode is an overprovisioning file that has been trimmed
@@ -98,20 +98,22 @@ INODE_NO_RSRC_FORK | 0x00008000 | The inode doesn't have a resource fork
 INODE_ALLOCATION_SPILLEDOVER | 0x00010000 | The inode's file content has some space allocated outside of the preferred storage tier for that file
 INODE_FAST_PROMOTE | 0x00020000 | This inode is scheduled for promotion from slow storage to fast storage
 INODE_HAS_UNCOMPRESSED_SIZE | 0x00040000 | This inode stores its uncompressed size in the inode
-INODE_IS_PURGEABLE | 0x00080000 | This inode will be deleted at the next purge
-INODE_WANTS_TO_BE_PURGEABLE | 0x00100000 | This inode should become purgeable when its link count drops to one
+INODE_IS_PURGEABLE | 0x00080000 | This inode is [purgeable](/post/2026/12/22/APFS-Purgeable-Files): the system may delete it to free space
+INODE_WANTS_TO_BE_PURGEABLE | 0x00100000 | This inode should become purgeable when its link count drops to one or, if it has only one link, once the file is no longer in use
 INODE_IS_SYNC_ROOT | 0x00200000 | This inode is the root of a sync hierarchy for `fileproviderd`
 INODE_SNAPSHOT_COW_EXEMPTION | 0x00400000 | This inode is exempt from copy-on-write behavior if the data is part of a snapshot
 INODE_PROT_CLASS_UPGRADE_ROLLIP | 0x00800000 | Per-file key upgrade rotation is in progress for this inode
-INODE_PURGEABLE_MARK_CHILDREN | 0x02000000 | Mark children as purgeable when they are created in this directory
+INODE_IS_SYNTHETIC | 0x01000000 | The inode is reported to programs as synthetic (descriptive name)
+INODE_PURGEABLE_MARK_CHILDREN | 0x02000000 | Regular files that are created in, moved into, or cloned into this directory become purgeable
 INODE_HAS_SOURCE_PURGE_ID | 0x04000000 | The inode has an `INO_EXT_TYPE_SOURCE_PURGE_ID` extended field
-INODE_HAS_ATTRIBUTION_TAG | 0x10000000 | The inode has an attribution tag hash extended field
-INODE_MAINTAIN_SPECULATIVE_TELEMETRY | 0x20000000 | This inode participates in speculative telemetry tracking (inherited from parent)
-INODE_SPECULATIVE_TELEMETRY_ACTIVE | 0x40000000 | Speculative telemetry is actively recording state transitions for this inode
+INODE_ALLOCATE_PERSIST | 0x08000000 | Space preallocated past the end of the file is kept after the file is closed (descriptive name)
+INODE_HAS_ATTRIBUTION_TAG | 0x10000000 | The inode has an [attribution tag](/post/2026/12/22/APFS-Attribution-Tags) hash extended field
+INODE_DIR_STATS_SPACE_ATTRIBUTION | 0x20000000 | This inode is counted by a directory whose statistics are used for space attribution (inherited from parent; descriptive name)
+INODE_SPECULATIVE_TELEMETRY_ACTIVE | 0x40000000 | This inode is tracked by [speculative download telemetry](/post/2026/06/12/APFS-Speculative-Telemetry)
 
-Three compound flag masks are also useful for understanding flag inheritance:
+Two compound flag masks are also useful for understanding flag inheritance:
 
-- `INODE_INHERITED_INTERNAL_FLAGS` (`MAINTAIN_DIR_STATS | SNAPSHOT_COW_EXEMPTION | MAINTAIN_SPECULATIVE_TELEMETRY`): Flags that new inodes inherit from their parent directory.
+- `INODE_INHERITED_INTERNAL_FLAGS` (`MAINTAIN_DIR_STATS | SNAPSHOT_COW_EXEMPTION | DIR_STATS_SPACE_ATTRIBUTION`): Flags that new inodes inherit from their parent directory.
 - `INODE_CLONED_INTERNAL_FLAGS` (`HAS_RSRC_FORK | NO_RSRC_FORK | HAS_FINDER_INFO | SNAPSHOT_COW_EXEMPTION`): Flags that propagate from a source inode to its clone.
 
 ## Directory Records
@@ -133,6 +135,16 @@ typedef struct j_drec_hashed_key {
 - `hdr`: The record's header
 - `name_len_and_hash`: Encodes the length (in bytes, including the trailing null character) of the UTF-8 encoded name in the 10 _least significant bits_ and a 22-bit hash of the name in the upper bits.
 - `name`: A null-terminated UTF-8 encoded name of the entry
+
+Volumes that have neither `APFS_INCOMPAT_CASE_INSENSITIVE` nor `APFS_INCOMPAT_NORMALIZATION_INSENSITIVE` set do not store a hash. Their directory records use a different key, in which a 16-bit name length is followed directly by the name:
+
+```cpp
+typedef struct j_drec_key {
+    j_key_t hdr;       // 0x00
+    uint16_t name_len; // 0x08
+    uint8_t name[0];   // 0x0A
+} j_drec_key_t;
+```
 
 
 The value for a directory record is variable sized to account for any _extended fields_ that may be stored after the record.
@@ -192,7 +204,7 @@ typedef struct xf_blob {
 } xf_blob_t;
 ```
 - `xf_num_exts`: The number of extended fields
-- `xf_used_data`: The amount of space (in bytes) used to store the xfields
+- `xf_used_data`: The size (in bytes) of the extended field data, including padding but not including this header or the `x_field_t` array
 - `xf_data`: The extended fields
 
 An `x_field_t` array is stored at the end of the `xf_blob_t` header.  There is one entry for each extended field.
@@ -209,7 +221,7 @@ typedef struct x_field {
 - `x_flags`: The extended field's flags
 - `x_size`: The size, in bytes, of the data stored in the extended field
 
-The data for the extended fields is stored after the `x_field_t` array.  Importantly, this data is stored in the same order as the `x_field_t` array and is aligned on eight-byte boundaries.  The padding bytes are not included in the `x_size` field.  The type of this data depends on the type of the extended field.
+The data for the extended fields is stored after the `x_field_t` array.  Importantly, this data is stored in the same order as the `x_field_t` array and is aligned on eight-byte boundaries.  The alignment is relative to the start of the data area, which immediately follows the array.  The padding bytes are not included in the `x_size` field.  The type of this data depends on the type of the extended field.
 
 #### Extended Field Types (Inode Records)
 
@@ -220,24 +232,25 @@ INO_EXT_TYPE_SNAP_XID | 1 | `xid_t` | The transaction identifier for a snapshot
 INO_EXT_TYPE_DELTA_TREE_OID | 2 | `oid_t` | The virtual object identifier of the file-system tree that corresponds to a snapshot's extent delta list
 INO_EXT_TYPE_DOCUMENT_ID | 3 | `uint32_t` | The file's document identifier
 INO_EXT_TYPE_NAME | 4 | _UTF-8 string_ | The name of the file
-INO_EXT_TYPE_PREV_FSIZE | 5 | `uint64_t` | The file's previous size
+INO_EXT_TYPE_PREV_FSIZE | 5 | `uint64_t` | The size the file must have if a size change was interrupted: the old size for a file that was growing, the new size for a file that was being truncated. When this field is present in a snapshot or on a read-only volume, macOS reports it as the file's size instead of the size in the data stream
 INO_EXT_TYPE_RESERVED_6 | 6 | | _reserved_
-INO_EXT_TYPE_FINDER_INFO | 7 | _32 bytes_ | Opaque data used by Finder
+INO_EXT_TYPE_FINDER_INFO | 7 | _32 bytes_ | Opaque data used by Finder (not used by current versions, which store it in the `com.apple.FinderInfo` extended attribute)
 INO_EXT_TYPE_DSTREAM | 8 | `j_dstream_t` | A data stream
 INO_EXT_TYPE_RESERVED_9 | 9 | | _reserved_
-INO_EXT_TYPE_DIR_STATS_KEY | 10 | `uint64_t` | The object identifier used to look up the directory's statistics (`j_dir_stats_val_t`) record
+INO_EXT_TYPE_DIR_STATS_KEY | 10 | `uint64_t` | The key of the directory statistics record that counts this inode (its own or that of a directory above it)
 INO_EXT_TYPE_FS_UUID | 11 | `uuid_t` | The UUID of the volume that originally contained this inode
 INO_EXT_TYPE_UNRAW_SIZE | 12 | `uint64_t` | The unencrypted (raw) file size for a raw-encrypted inode
 INO_EXT_TYPE_SPARSE_BYTES | 13 | `uint64_t` | The number of sparse bytes in the data stream
-INO_EXT_TYPE_RDEV | 14 | `uint32_t` | The device identifier for a block- or character-special device
+INO_EXT_TYPE_RDEV | 14 | `uint32_t` | The device identifier for a block- or character-special device (not used on volumes with `APFS_INCOMPAT_EXPANDED_RECORDS`, which store it in the `uncompressed_size` field)
 INO_EXT_TYPE_PURGEABLE_FLAGS | 15 | `uint64_t` | The pending purgeable state flags applied when the inode becomes purgeable
 INO_EXT_TYPE_ORIG_SYNC_ROOT_ID | 16 | `uint64_t` | The inode number of the sync-root hierarchy that this file originally belonged to
-INO_EXT_TYPE_NLINK | 17 | `uint64_t` | A directory's link count (legacy; current volumes store this in `nlink`)
-INO_EXT_TYPE_SOURCE_PURGE_ID | 18 | `uint64_t` | The source purge identifier used for purgeable-record lookup (set during clone operations)
-INO_EXT_TYPE_ATTRIBUTION_TAG_HASH | 19 | `uint64_t` | A hash of the file's attribution tag (code signing identity)
+INO_EXT_TYPE_NLINK | 17 | `uint64_t` | The number of subdirectories in a directory (only on volumes with the read-only compatible feature 0x02 and without `APFS_INCOMPAT_EXPANDED_RECORDS`, which store it in the `uncompressed_size` field)
+INO_EXT_TYPE_SOURCE_PURGE_ID | 18 | `uint64_t` | The `private_id` of the purgeable file that this file was cloned from
+INO_EXT_TYPE_ATTRIBUTION_TAG_HASH | 19 | `uint64_t` | A hash of the file's [attribution tag](/post/2026/12/22/APFS-Attribution-Tags) (code-signing identifier)
 INO_EXT_TYPE_SPEC_TELEMETRY_STATE | 20 | `uint16_t` | Speculative download telemetry state (legacy; read and removed but never written)
 INO_EXT_TYPE_CLONEGROUP_ID | 21 | `uint64_t` | The clone group identifier this inode belongs to
-INO_EXT_TYPE_SPEC_TELEMETRY_TRIGGER | 22 | `uint64_t` | Speculative download telemetry trigger information for purgeable files
+INO_EXT_TYPE_SPEC_TELEMETRY_TRIGGER | 22 | `uint64_t` | Directory statistics key kept on a purged directory until it is deleted (older versions)
+INO_EXT_TYPE_STRICT_CLASS_F | 23 | `uint8_t` | Marks a protection class F file created under strict content protection (volumes with per-file keys that do not have the `APFS_FS_SCALEABLE_PFK` flag). Its presence is what matters; the value is zero (written starting with APFS 3277, macOS 27 beta; descriptive name)
 
 #### Extended Field Types (Directory Records)
 
@@ -263,14 +276,14 @@ XF_RESERVED_80 | 0x0080 | _reserved_
 
 ## Directory Statistics
 
-Directories with the `INODE_MAINTAIN_DIR_STATS` flag store a separate _directory statistics record_ (type `APFS_TYPE_DIR_STATS`) in the File System Tree. This record provides aggregate information about the directory and all its descendants.
+Directories with the `INODE_DIR_STATS_ORIGIN` flag own a separate _directory statistics record_ (type `APFS_TYPE_DIR_STATS`) that provides aggregate information about the directory and all its descendants. Files and directories below it inherit the `INODE_MAINTAIN_DIR_STATS` flag but have no record of their own: their `INO_EXT_TYPE_DIR_STATS_KEY` extended field holds the key of the origin's record.
 
 ```cpp
 typedef struct j_dir_stats_key {
     j_key_t hdr; // 0x00
 } j_dir_stats_key_t; // 0x08
 ```
-- `hdr`: The record's header. The object identifier is the directory's inode number.
+- `hdr`: The record's header. The object identifier is not the directory's inode number: it is a separate identifier allocated from `apfs_next_obj_id` and stored in the directory's `INO_EXT_TYPE_DIR_STATS_KEY` extended field.
 
 ```cpp
 typedef struct j_dir_stats_val {
@@ -281,11 +294,49 @@ typedef struct j_dir_stats_val {
 } j_dir_stats_val_t;       // 0x20
 ```
 - `num_children`: The total number of files and directories in this directory and its descendants (recursive count)
-- `total_size`: The total size, in bytes, of all files in this directory and its descendants. A hard-linked file contributes to `total_size` for each directory it appears in.
-- `chained_key`: The parent directory's file-system object identifier. This forms a chain that allows propagating size changes up the directory hierarchy.
+- `total_size`: The total allocated size, in bytes, of all files in this directory and its descendants (not counting sparse ranges). A hard-linked file is counted only once, in the directory that holds its primary link.
+- `chained_key`: The key of the directory statistics record that encloses this one (the nearest ancestor that owns a record), or zero if there is none. This forms a chain that allows propagating size changes up the directory hierarchy.
 - `gen_count`: A monotonically increasing counter incremented each time this directory or its children are modified
 
-The `INODE_DIR_STATS_ORIGIN` flag distinguishes directories that explicitly have stats enabled from those that inherited it. The `chained_key` field allows size and count updates to propagate up the directory tree when files are created, deleted, or resized.
+The `INODE_DIR_STATS_ORIGIN` flag distinguishes the directories that own a record from the files and directories that inherited the tracking. The `chained_key` field allows size and count updates to propagate up the directory tree when files are created, deleted, or resized.
+
+### Expanded Directory Statistics
+
+On volumes with the `APFS_INCOMPAT_EXPANDED_RECORDS` flag set, an [expanded record](/post/2022/12/15/APFS-FSTrees) with the subtype 18 is used instead of the one shown above. Its key is a `j_expanded_key_t` with no additional fields, and it is found through the same `INO_EXT_TYPE_DIR_STATS_KEY` extended field.
+
+```cpp
+typedef struct j_dir_stats_expanded_val {
+    uint64_t num_children;   // 0x00
+    uint64_t total_size;     // 0x08
+    uint64_t rsrc_fork_size; // 0x10
+    uint64_t origin_id;      // 0x18
+    uint64_t chained_key;    // 0x20
+    uint64_t gen_count;      // 0x28
+    uint32_t flags;          // 0x30
+    uint8_t xfields[];       // 0x34
+} j_dir_stats_expanded_val_t;
+```
+- `num_children`, `total_size`, `chained_key`, `gen_count`: The same as in `j_dir_stats_val_t`
+- `rsrc_fork_size`: The total allocated size of the resource forks below this directory (only kept when flag 0x0001 is set)
+- `origin_id`: The inode number of the directory that the statistics belong to
+- `flags`: The record's flags (see below)
+- `xfields`: Optional extended fields (same format as inode extended fields, but with their own type numbers). Each is 8 bytes long: type 1 is the size of cloned data, type 2 is the key of a temporary _shadow_ record, type 3 is the purgeable size, and type 4 is the purgeable size of resource forks.
+
+{: style="margin-left: 0"}
+Flag | Description
+-----|------------
+0x0001 | The size of resource forks is tracked
+0x0002 | The record was set up by space attribution
+0x0004 | The size of cloned data is tracked (extended field 1)
+0x0008 | The purgeable size is tracked (extended field 3)
+0x0010 | This is a shadow record: the directory's previous record, which keeps the previous totals until the new ones are complete
+0x0020 | The totals are being calculated. If extended field 2 is present, it holds the key of the shadow record with the previous totals
+0x0040 | The directory is purgeable as a unit and has not changed since it was marked
+0x0080 | This is the directory's current record. The flag stays set after the calculation is finished
+0x0100 | The totals are out of date and need to be recalculated
+0x0800 | The purgeable size of resource forks is tracked (extended field 4)
+
+When flag 0x0020 or 0x0100 is set, do not rely on the totals in the record.
 
 ## Directory Record Hash Computation
 
@@ -294,13 +345,12 @@ The `name_len_and_hash` field in `j_drec_hashed_key_t` stores a precomputed hash
 The hash is computed as follows:
 
 1. Start with the filename as a null-terminated UTF-8 string.
-2. Normalize the string using canonical decomposition (NFD). If the volume has `APFS_INCOMPAT_NORMALIZATION_INSENSITIVE` set, also apply Unicode case folding during normalization.
+2. Normalize the string using canonical decomposition (NFD). If the volume has `APFS_INCOMPAT_CASE_INSENSITIVE` set, also apply Unicode case folding during normalization. Volumes with `APFS_INCOMPAT_NORMALIZATION_INSENSITIVE` set are case-sensitive, so no case folding is applied.
 3. Represent the normalized filename as a sequence of UTF-32 code points (4 bytes each, little-endian). Do not include the null terminator.
-4. Compute the CRC-32C hash of the UTF-32 data with an initial CRC value of `0xFFFFFFFF`.
-5. Complement the bits of the hash (XOR with `0xFFFFFFFF`).
-6. Keep only the low 22 bits.
+4. Compute the CRC-32C of the UTF-32 data with an initial value of `0xFFFFFFFF` and no final XOR. (Most CRC-32C library functions apply a final XOR with `0xFFFFFFFF`; if yours does, complement its result to undo it.)
+5. Keep only the low 22 bits.
 
-This hash enables the B-Tree to quickly narrow down candidate entries without performing full Unicode normalization on every comparison. During lookups, the `name_len_and_hash` field is compared numerically first; only entries with matching hashes proceed to a full byte-by-byte name comparison.
+This hash enables the B-Tree to quickly narrow down candidate entries without performing full Unicode normalization on every comparison. Entries are ordered by the 22-bit hash (not by the whole `name_len_and_hash` value, whose low bits hold the length) and then by name. During lookups, only entries with a matching hash proceed to a full name comparison. The stored name keeps its original case and normalization, so that comparison must apply the same normalization and case folding as the hash.
 
 On case-insensitive volumes, two filenames that differ only in case (e.g., `README.md` and `readme.md`) produce the same hash and are treated as the same entry. The case folding in step 2 ensures this.
 

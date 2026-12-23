@@ -5,6 +5,7 @@ series: "APFS Internals"
 series_part: 15
 categories: [file-systems, apfs]
 tags: [apfs, hard-links, siblings]
+last_modified_at: 2026-12-22
 ---
 
 In our [post on Inode and Directory Records](/post/2022/12/16/APFS-Inode-and-Directory-Records), we noted that a single inode may be referenced by more than one directory record, as is the case with hard links. In [File System Trees](/post/2022/12/15/APFS-FSTrees), we listed `APFS_TYPE_SIBLING_LINK` and `APFS_TYPE_SIBLING_MAP` among the record types. Today we examine how APFS explicitly tracks hard links through a mechanism called _siblings_.
@@ -86,6 +87,8 @@ When a hard link is removed:
 1. Both the sibling link record and sibling map record are deleted.
 2. If the removed link was the primary link, the inode's metadata is updated to reflect the next-lowest sibling as the new primary.
 
+When only one link remains, its sibling link record, sibling map record, and `DREC_EXT_TYPE_SIBLING_ID` field are left in place; they are only dropped if that last link is later renamed or deleted.
+
 ## Hard-Link Fixup at Mount
 
 On volumes where the `APFS_FEATURE_HARDLINK_MAP_RECORDS` feature flag (bit 1 of `apfs_features`) is not set, the implementation runs a fixup pass at mount time. This pass iterates all `APFS_TYPE_SIBLING_LINK` records and ensures a corresponding `APFS_TYPE_SIBLING_MAP` record exists for each one. Progress is tracked via the `fixup-hardlink-progress` extended attribute on the root directory (inode 2), which stores the last processed object identifier.
@@ -97,7 +100,8 @@ Once fixup completes, `APFS_FEATURE_HARDLINK_MAP_RECORDS` is set and the progres
 Sibling records are valuable for forensic analysis:
 
 - They allow complete enumeration of all paths to a file without scanning every directory entry on the volume.
-- The `parent_id` in sibling link records reveals which directories contain links to a file, even if some of those directory entries have been deleted or are in snapshots.
+- The `parent_id` in sibling link records reveals which directories contain links to a file. Sibling records are removed in the same transaction as the directory entry they describe, so links that have since been deleted must be recovered from a snapshot or from older versions of the tree nodes.
+- A file with an `nlink` of 1 that still has sibling records had at least one other hard link in the past.
 - Inconsistencies between sibling records and directory entries (or between sibling link and sibling map records) may indicate tampering or corruption.
 - The `DREC_EXT_TYPE_SIBLING_ID` extended field in directory records provides a cross-reference that can validate the integrity of the sibling mapping.
 

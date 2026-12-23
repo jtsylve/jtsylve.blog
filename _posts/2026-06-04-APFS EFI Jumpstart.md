@@ -5,15 +5,16 @@ series: "APFS Internals"
 series_part: 11
 categories: [file-systems, apfs]
 tags: [apfs, efi, boot]
+last_modified_at: 2026-12-22
 ---
 
-APFS containers include an embedded EFI driver that allows UEFI firmware to boot from APFS partitions without requiring a built-in APFS driver. This post covers the `nx_efi_jumpstart_t` structure and the boot procedure that uses it.
+APFS containers can include an embedded EFI driver that allows UEFI firmware to boot from APFS partitions without requiring a built-in APFS driver. This post covers the `nx_efi_jumpstart_t` structure and the boot procedure that uses it.
 
 ## Overview
 
 The EFI jumpstart mechanism is intentionally simple. The driver can be located by reading a few data structures starting from physical block zero, without any B-Tree traversal or complex APFS parsing. This minimal dependency means that UEFI firmware (or virtualization software) can load the APFS driver with only basic block-read capability.
 
-The `nx_efi_jumpstart` field of the [NX Superblock](/post/2022/12/06/APFS-NX-Superblock) stores the physical block address of the jumpstart structure. This field is written during container creation and is not used by the kernel APFS driver during normal operation.
+The `nx_efi_jumpstart` field of the [NX Superblock](/post/2022/12/06/APFS-NX-Superblock) stores the physical block address of the jumpstart structure. A value of zero means that the container has no embedded driver. The kernel APFS driver does not need the jumpstart to mount volumes, but in macOS 26 it is the component that embeds, replaces, or removes the EFI driver when a system tool asks for it. It also moves the jumpstart and the driver to other blocks when a container is shrunk. The macOS 27.2 driver no longer contains this code and leaves an existing jumpstart alone.
 
 ## Boot Procedure
 
@@ -21,7 +22,7 @@ To boot from an APFS partition using the embedded EFI driver:
 
 1. Read physical block zero (the container superblock). Verify the Fletcher-64 checksum and confirm `nx_magic` equals `NX_MAGIC` (`'BSXN'`).
 
-2. Read the physical block at the address in `nx_efi_jumpstart`.
+2. Read the physical block at the address in `nx_efi_jumpstart`. If the field is zero, the container has no embedded driver.
 
 3. Verify `nej_magic` equals `NX_EFI_JUMPSTART_MAGIC` (`'RDSJ'`), verify the Fletcher-64 checksum, and confirm `nej_version` is 1.
 
@@ -82,8 +83,8 @@ The EFI jumpstart structure is useful for forensic validation:
 
 - Its presence and validity confirm that the partition was formatted as APFS (as opposed to being partially overwritten).
 - The driver extents reference physical blocks that should be within the container's bounds. Out-of-range addresses indicate corruption.
-- The jumpstart structure is independent of checkpoints. Since it is only written during container creation, it provides a stable reference point that survives checkpoint-level corruption.
+- The jumpstart structure is not stored in the checkpoint areas, so it can survive checkpoint-level corruption. It is not fixed, however: when the EFI driver is updated or the container is shrunk, the structure and the driver are written to new blocks and the old blocks are freed. Older copies may be recoverable, and the `o_xid` of the structure tells you when it was last written, not when the container was created.
 
 ## Conclusion
 
-The EFI jumpstart mechanism provides a minimal, self-contained boot path for APFS containers. Its simplicity (a single physical object with direct extent references) ensures that UEFI firmware can load the APFS driver without implementing any of the complex B-Tree or checkpoint logic that the rest of APFS requires.
+The EFI jumpstart mechanism provides a minimal, self-contained boot path for APFS containers. Its simplicity (a single physical object with direct extent references) means that UEFI firmware can load the APFS driver without implementing any of the complex B-Tree or checkpoint logic that the rest of APFS requires.

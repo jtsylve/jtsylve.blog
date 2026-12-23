@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 22
 categories: [file-systems, apfs]
 tags: [apfs, decryption, encryption]
-last_modified_at: 2026-06-15
+last_modified_at: 2026-12-22
 ---
 
 Now that we know how to parse the [File System Tree](/post/2022/12/15/APFS-FSTrees), [analyze keybags](/post/2022/12/21/APFS-Keybags), and [unwrap decryption keys](/post/2022/12/22/APFS-Wrapped-Keys), it's time to put it all together and learn how to decrypt file system metadata and file data on encrypted volumes in APFS.
@@ -21,11 +21,13 @@ APFS_FS_UNENCRYPTED | 0x01 | Volume is not encrypted
 APFS_FS_ONEKEY | 0x08 | Single per-volume encryption key (software encryption)
 APFS_FS_SCALEABLE_PFK | 0x100 | Per-file keys with separate crypto state records
 
-If `APFS_FS_UNENCRYPTED` is set, no decryption is needed. If `APFS_FS_ONEKEY` is set, the single Volume Encryption Key (VEK) obtained from the [keybag](/post/2022/12/21/APFS-Keybags) is used for all data. If per-file keys are in use, each file has its own encryption state stored in `APFS_TYPE_CRYPTO_STATE` records in the File System Tree.
+If `APFS_FS_UNENCRYPTED` is set, no decryption is needed. If `APFS_FS_ONEKEY` is set, the single Volume Encryption Key (VEK) obtained from the [keybag](/post/2022/12/21/APFS-Keybags) is used for all data. If per-file keys are in use, files that need their own key have an encryption state stored in an `APFS_TYPE_CRYPTO_STATE` record, and all other files are encrypted with the volume's key.
+
+If the `apfs_er_state_oid` field of the volume superblock is not zero, the volume is in the middle of being encrypted or decrypted, and these flags describe the state it is changing to. Its file data is then a mix of encrypted and unencrypted blocks; see [Encryption Rolling](/post/2026/06/10/APFS-Encryption-Rolling).
 
 ## Per-File Crypto State
 
-On volumes with per-file encryption, each file's encryption state is stored in a `j_crypto_val_t` record:
+On volumes with per-file encryption, a file normally gets its own key only if its [protection class](/post/2022/12/21/APFS-Keybags) is A, B, or F, or if its inode has the `INODE_PROT_CLASS_EXPLICIT` flag set. A request for class D is stored as class C. Other files, including those in the default class C, share the volume's key: their `default_crypto_id` is `CRYPTO_SW_ID` (4), and their extents have the `FEXT_CRYPTO_ID_IS_TWEAK` flag set. For a file with its own key, the encryption state is stored in a `j_crypto_val_t` record:
 
 ```cpp
 typedef struct j_crypto_val {
@@ -33,12 +35,12 @@ typedef struct j_crypto_val {
     wrapped_crypto_state_t state;       // 0x04
 } j_crypto_val_t;
 ```
-- `refcnt`: Reference count (how many inodes share this crypto state)
+- `refcnt`: Reference count (how many data streams and file extents use this crypto state)
 - `state`: The wrapped encryption state including the protection class and wrapped key
 
 The `wrapped_crypto_state_t` contains the file's protection class, key revision, OS version that created the key, and the actual wrapped key data. The `default_crypto_id` field in a file's `j_dstream_t` references this crypto state record.
 
-For single-key volumes (`APFS_FS_ONEKEY`), the `crypto_id` in file extent records contains the AES-XTS tweak directly rather than referencing a crypto state record. The placeholder constant `CRYPTO_SW_ID` (4) is used for the `default_crypto_id` on these volumes.
+On single-key volumes (`APFS_FS_ONEKEY`), the `crypto_id` in a file extent record does not reference a crypto state record. It holds the block number from which the extent's AES-XTS tweaks are computed (see [Encrypted Extents](#encrypted-extents)). The placeholder constant `CRYPTO_SW_ID` (4) is used for the `default_crypto_id` on these volumes.
 
 ## Tweaks
 
@@ -64,15 +66,17 @@ typedef struct omap_val {
 } omap_val_t;        // 0x10
 ```
 
-If the `ov_flags` bit-field member has the `OMAP_VAL_ENCRYPTED` flag set, then the virtual object located at `ov_paddr` is encrypted. These objects are never relocated without being re-encrypted, so the tweak of the first 512 bytes of data can be determined by the physical location of the data using the following logic, with the following tweak values incremented for each subsequent 512 bytes of data:
+If the `ov_flags` bit-field member has the `OMAP_VAL_ENCRYPTED` flag set, then the virtual object located at `ov_paddr` is encrypted. On software-encrypted volumes, these objects are never relocated without being re-encrypted, so the tweak of the first 512 bytes of data can be determined by the physical location of the data using the following logic, with the following tweak values incremented for each subsequent 512 bytes of data:
 
 ```cpp
 uint64_t tweak0 = (ov_paddr * block_size) / 512;
 ```
 
+Bits 8-10 of `ov_flags` hold a tweak type. The logic above applies to type 0. Encrypted volumes with the `APFS_INCOMPAT_SECONDARY_FSROOT` feature use type 1 for all of their virtual objects, where the tweak is derived from the node's object and transaction identifiers instead of its location (see [Object Maps](/post/2022/12/12/APFS-OMAP)).
+
 ### Encrypted Extents
 
-Extent data can be relocated on disk and is not guaranteed to be re-encrypted.  Due to this, the initial tweak value is stored in the `crypto_id` field of the `j_file_extent_val_t` file system record:
+Extent data can be relocated on disk and is not guaranteed to be re-encrypted.  Due to this, the block number that was used to compute the tweaks is stored in the `crypto_id` field of the `j_file_extent_val_t` file system record:
 
 ```cpp
 typedef struct j_file_extent_val {
@@ -81,6 +85,15 @@ typedef struct j_file_extent_val {
   uint64_t crypto_id;      // 0x10
 } j_file_extent_val_t;     // 0x18
 ```
+
+When the extent's `FEXT_CRYPTO_ID_IS_TWEAK` (0x01) flag is set, `crypto_id` is the physical block number at which the data was first encrypted. Like the physical address of a tree node, it must be converted to 512-byte units. If the flag is clear on a single-key volume, use `phys_block_num` instead.
+
+```cpp
+uint64_t base = (flags & FEXT_CRYPTO_ID_IS_TWEAK) ? crypto_id : phys_block_num;
+uint64_t tweak0 = (base * block_size) / 512;
+```
+
+The tweak is incremented for each subsequent 512 bytes of the extent.
 
 ## Complete Decryption Chain
 
@@ -93,16 +106,16 @@ Putting the pieces from our previous posts together, here is the full chain for 
 5. Decrypt the volume keybag using the volume’s UUID concatenated with itself.
 6. Find the `KB_TAG_VOLUME_UNLOCK_RECORDS` entry matching the user’s UUID. This contains the [wrapped KEK](/post/2022/12/22/APFS-Wrapped-Keys).
 7. Unwrap the KEK using the user’s password (via PBKDF2), then unwrap the VEK using the KEK (via RFC 3394).
-
-Two distinct operations are at play in steps 2 and 5. The keybag bytes are first decrypted (AES-XTS with a UUID-derived key, the widely-observed mechanism described above) to expose the keybag's entries; the individual wrapped keys held inside those entries (the VEK and KEK) are then unwrapped per RFC 3394. The spec documents only the RFC 3394 step, framing keybag access as key unwrapping and reserving AES-XTS for file and tree data.
 8. Decrypt FS-Tree nodes with position-based tweaks.
-9. Decrypt file extents with `crypto_id`-based tweaks.
+9. Decrypt file extents with tweaks computed from the block number in `crypto_id`.
 
-The VEK is not used directly to decrypt data. Per the spec's _Media Key Derivation_, a software-encrypted volume's data is protected with an AES-XTS _composite key_ derived from the unwrapped VEK and the volume UUID. Because the volume UUID is an input to that key, erasing the volume UUID (by destroying the volume superblock) renders the data unrecoverable even if the VEK is known.
+Two distinct operations are at play in steps 2 and 5. The keybag bytes are first decrypted (AES-XTS with a UUID-derived key, as described above) to expose the keybag's entries; the individual wrapped keys held inside those entries (the VEK and KEK) are then unwrapped per RFC 3394.
+
+The unwrapped VEK is used directly as the AES-XTS key: for a 256-bit VEK, the first 16 bytes are the data key and the last 16 bytes are the tweak key. The one exception is a 128-bit VEK migrated from Core Storage, whose second half is derived as described in [Wrapped Keys](/post/2022/12/22/APFS-Wrapped-Keys). The volume UUID is not an input to the data key. It protects the volume keybag, so anyone who already holds the VEK can decrypt the volume without it. (An earlier version of this post stated otherwise.)
 
 ## Secure Erasure
 
-APFS keybags are encrypted using their owning UUID (container or volume). This enables _crypto-erasure_: destroying the UUID renders the keybag permanently unreadable, making all encrypted data inaccessible without needing to overwrite every block. For a volume, erasing the volume superblock destroys its UUID. For a container, all copies of the container superblock must be destroyed: both the checkpoint copies in the descriptor area and the copy at block zero.
+On software-encrypted volumes, APFS keybags are encrypted using their owning UUID (container or volume). This enables _crypto-erasure_: once the wrapped keys can no longer be read, all encrypted data is inaccessible without needing to overwrite every block. For a volume, erasing the volume superblock is not sufficient, because the volume's UUID is also stored in the `ke_uuid` field of its entries in the container keybag. When APFS deletes a volume, it wipes the volume keybag and removes the volume's `KB_TAG_VOLUME_KEY` and `KB_TAG_VOLUME_UNLOCK_RECORDS` entries from the container keybag. For a container, all copies of the container superblock must be destroyed: both the checkpoint copies in the descriptor area and the copy at block zero.
 
 ## Conclusion
 

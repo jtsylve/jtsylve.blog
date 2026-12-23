@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 20
 categories: [file-systems, apfs]
 tags: [apfs, keybags, encryption]
-last_modified_at: 2026-06-01
+last_modified_at: 2026-12-22
 ---
 
 APFS is designed with encryption in mind and removes the need for the [Core Storage layer](https://en.wikipedia.org/wiki/Core_Storage) used to provide encryption in HFS+. When you enable encryption on a volume, the entire [_File System Tree_](/post/2022/12/15/APFS-FSTrees) and the contents of files within that volume are encrypted. The type of encryption depends on the capabilities of the hardware that it is running on. For example, hardware encryption is used for internal storage on devices that support it, such as macOS computers with T2, M1, or M2 security chips and all iOS devices. Software encryption is used for external and internal storage devices without hardware encryption support. When hardware encryption is used, the data cannot be decrypted on any other device.  For our purposes, we will focus on the software encryption mechanisms used in macOS.  The hardware encryption functions similarly, but the security chip must broker all decryption operations.
@@ -85,12 +85,13 @@ KB_TAG_MEDIA_KEY | 1 | The media keybag wrapping key (legacy; used in ramdisk/ef
 KB_TAG_VOLUME_KEY | 2 | The key data stores a wrapped VEK
 KB_TAG_VOLUME_UNLOCK_RECORDS | 3 | In a container's keybag, the key data stores the location of the volume's keybag; in a volume keybag, the key data stores a wrapped KEK.
 KB_TAG_VOLUME_PASSPHRASE_HINT | 4 | The key data stores a user's password hint as plain text
-KB_TAG_WRAPPING_M_KEY | 5 | The key data stores a key that's used to wrap a media key
-KB_TAG_VOLUME_M_KEY | 6 | The key data stores a key that's used to wrap volume media keys
+KB_TAG_WRAPPING_M_KEY | 5 | Documented by Apple as a key used to wrap a media key. Current versions use it in a container's keybag, on hardware-encrypted devices, for a volume's new wrapped VEK while a key change is in progress
+KB_TAG_VOLUME_M_KEY | 6 | Documented by Apple as a key used to wrap volume media keys. Current versions use it in a volume's keybag, on hardware-encrypted devices, for an unlock record (wrapped KEK) that is marked for removal
 KB_TAG_VOLUME_DEVICE_KEY | 7 | A class-based device wrapping key for hardware encryption configurations
-KB_TAG_RESERVED_F8 | 0xF8 | _reserved_
+_(unnamed)_ | 8, 9, 12-15 | Additional media keys, only on hardware-encrypted devices. Their purpose is unknown
+KB_TAG_RESERVED_F8 | 0xF8-0xFF | Documented by Apple as reserved (0xF8 only). Current versions use these eight tags in a container's keybag for opaque data (up to 2,048 bytes) that system software stores for a volume
 
-When iterating keybag entries, each entry must be aligned to a 16-byte boundary. After reading `ke_keylen` bytes of `ke_keydata`, advance the pointer to the next 16-byte-aligned position before reading the next `keybag_entry_t`. Additionally, `ke_keylen` must be less than 512 bytes, and `kl_nbytes` must be at least 16 and must not exceed the keybag's total allocation size minus 32 (the size of the `obj_phys_t` header).
+When iterating keybag entries, each entry must be aligned to a 16-byte boundary. After reading `ke_keylen` bytes of `ke_keydata`, advance the pointer to the next 16-byte-aligned position before reading the next `keybag_entry_t`. Additionally, `ke_keylen` must not exceed 512 bytes (2,048 bytes for the tags 0xF8-0xFF), and `kl_nbytes` must be at least 16 and must not exceed the keybag's total allocation size minus 32 (the size of the `obj_phys_t` header).
 
 ### Protection Classes
 
@@ -104,9 +105,9 @@ B (Protected Unless Open) | 2 | Until the file is closed after first unlock
 C (Protected Until First User Authentication) | 3 | After first unlock until reboot (default)
 D (No Protection) | 4 | Always available
 F (No Protection, Non-Persistent Key) | 6 | No protection with a volatile key; for temporary files that do not survive reboots (e.g. swap)
-G | 7 | Reserved
+G (called CX in recent versions) | 7 | Documented by Apple as reserved. Current versions (macOS 26.5.1 and later, at least) accept it for files, and its keys can expire separately from the device's lock state
 
-Each file's protection class is stored in the `default_protection_class` field of its `j_inode_val_t` and in the `persistent_class` field of its `wrapped_crypto_state_t` record.
+Each file's protection class is stored in the `default_protection_class` field of its `j_inode_val_t`. If the file has its own encryption key, the class is also stored in the `persistent_class` field of its `wrapped_crypto_state_t` record.
 
 ### Container Keybags
 
@@ -115,6 +116,8 @@ The `nx_keylocker` field of the container's [_NX Superblock_](/post/2022/12/06/A
 ```python
 container_keybag_key = container_uuid + container_uuid
 ```
+
+The tweak of the keybag's first 512 bytes is its physical location in 512-byte units, `(pr_start_paddr * block_size) / 512`, and it is incremented for each subsequent 512 bytes. After decryption, a keybag is a normal object with a valid `obj_phys_t` checksum calculated over all `pr_block_count` blocks. Its `o_type` is `'keys'` (0x6b657973) for a container keybag or `'recs'` (0x72656373) for a volume keybag. A bad checksum or type means that the wrong UUID or tweak was used.
 
 Once decrypted, the container keybag stores the location of each encrypted volume's keybag as well as the wrapped `VEK` for each.
 
