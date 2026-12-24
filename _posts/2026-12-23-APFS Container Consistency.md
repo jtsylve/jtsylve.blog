@@ -11,18 +11,11 @@ The earlier posts in this series describe each structure of an APFS container by
 
 ## Overview
 
-The rules in this post come from Apple. The private `APFS.framework` of macOS 27.3.1 contains a container checker (`nx_check` and `btree_check`) that the kernel driver does not have. It walks the space manager, the reaper, all object maps, and the B-Trees of every volume, and reports each violation that it finds.
-
-Two things should be kept in mind:
-
-- **The checker does not run in practice.** It is part of the framework's own code for opening a container, but the functions in macOS 27.3.1 that open one all ask to skip it. I read it as a specification written by the people who wrote the file system, not as something that every Mac has verified. The rules below state what the code intends to check.
-- **`fsck_apfs` is a separate program** with its own, more extensive checks.
-
-What the kernel driver does is much more limited. When it mounts a container on external storage, it reads the chunk info blocks and those objects that were written by the last few transactions: unencrypted objects that are listed in the object maps, and nodes of the extent reference and snapshot metadata trees. If one of them cannot be read or has a bad checksum, the driver tries an older checkpoint.
+Apple does not document these rules. They are based on my analysis of a container checker in the private `APFS.framework` of macOS 27.3.1. The driver checks much less when it mounts a container, so a container that can be mounted is not necessarily consistent.
 
 All rules apply to a single [checkpoint](/post/2022/12/07/APFS-Checkpoint-Maps). Read the space manager, the reaper, and the free queues from the ephemeral objects that belong to the superblock you are checking, not from the newest copies on disk.
 
-I tested the rules on a small container that was created and used by macOS 15.7, and it violated none of them. That container had one chunk info block, no snapshots, no encryption, and nothing waiting in the reaper, so the rules for chunk address blocks, reap lists, and deleted object map entries did not come into play.
+I tested the rules on disk images that were created and used by macOS 15.7, with sizes from 200 MB to 10 TB, and found no violations. The images included snapshots, an encrypted volume, deleted object map entries, chunk address blocks, and reap lists with entries. I also damaged copies of an image on purpose to make sure that the test finds errors. Fusion containers, sealed volumes, the file system trees of encrypted volumes, and containers with a fragmented internal pool or a blocked-out range were not part of the test.
 
 ## Transaction Identifiers
 
@@ -64,13 +57,13 @@ The CIBs, CABs, and bitmaps are stored in the [internal pool](/post/2026/06/02/A
 - `sm_ip_block_count` is 3 × U. (Ignore the most significant bit of this field.)
 - `sm_ip_bm_size_in_blocks` is the number of blocks needed for a bitmap with one bit per pool block, rounded up to a multiple of 64 bits.
 - `sm_ip_bm_tx_multiplier` is at least 4.
-- `sm_ip_bm_block_count` is `sm_ip_bm_tx_multiplier` × `sm_ip_bm_size_in_blocks`. (Ignore the most significant bit of this field.) It is limited to `0xFFFE` for very large containers.
+- `sm_ip_bm_block_count` is `sm_ip_bm_tx_multiplier` × `sm_ip_bm_size_in_blocks`. (Ignore the most significant bit of this field.)
 - Every CIB and every chunk bitmap has an address inside the pool.
-- The pool's own bitmaps use `sm_ip_bm_size_in_blocks` blocks of the bitmap area. The remaining blocks form the free list that starts at `sm_ip_bm_free_head`. Following the list must reach all of them exactly once and end at `sm_ip_bm_free_tail`, with `0xFFFF` as the last link. (The checker does not compare the end of the list with the tail. That part follows from the format.)
+- The pool's own bitmaps use `sm_ip_bm_size_in_blocks` blocks of the bitmap area. The remaining blocks form the free list that starts at `sm_ip_bm_free_head`. Following the list must reach all of them exactly once and end at `sm_ip_bm_free_tail`, with `0xFFFF` as the last link.
 
 One relation connects the pool's bitmap to everything stored in it. The zero bits in the bitmap, plus the blocks in the pool's free queue, equal 2 × U plus the number of chunks without a bitmap. In other words, apart from the blocks that wait in the free queue, the pool contains one copy of each block that the space manager needs, and nothing else.
 
-For example, the test container had 24 chunks, one CIB, and no CAB, so U is 25 and the pool has 75 blocks. The bitmap had 55 zero bits, and 16 blocks were in the free queue. 21 of the 24 chunks had no bitmap, and 55 + 16 = 2 × 25 + 21.
+For example, the 10 TB test container had 81,919 chunks, 651 CIBs, and 2 CABs, so U is 82,572 and the pool has 247,716 blocks. The bitmap had 247,044 zero bits, and 9 blocks were in the free queue. 81,909 of the chunks had no bitmap, and 247,044 + 9 = 2 × 82,572 + 81,909.
 
 ### Free Queues
 
@@ -81,7 +74,7 @@ For example, the test container had 24 chunks, one CIB, and no CAB, so U is 25 a
 ## Reaper
 
 - `nr_completed_id` is smaller than `nr_next_reap_id`.
-- `nr_flags` contains `NR_BHM_FLAG`, which is always set. (The checker's message for a missing flag is "reaper needs more cowbell".)
+- `nr_flags` contains `NR_BHM_FLAG`, which is always set.
 - If `nr_head` is zero, so is `nr_tail`. Otherwise, following `nrl_next` from `nr_head` ends at `nr_tail`.
 - If `nr_rlcount` is not zero, it is the number of reap list blocks.
 - In each reap list block, `nrl_max` is (block size − 64) / 40 and `nrl_count` is not larger than that. `nrl_first`, `nrl_last`, and `nrl_free` are smaller than `nrl_max` or `0xFFFFFFFF`.
@@ -92,7 +85,7 @@ The structures are described in the post on the [Reaper](/post/2026/06/03/APFS-R
 
 These rules apply to the [object map](/post/2022/12/12/APFS-OMAP) of the container and to that of each volume:
 
-- `om_tree_type` and `om_snapshot_tree_type` are `0x40000002` (a physical B-Tree). The checker also accepts `0x80000002` (an ephemeral one). The type of the snapshot tree only matters if `om_snapshot_tree_oid` is not zero.
+- `om_tree_type` and `om_snapshot_tree_type` are `0x40000002` (a physical B-Tree). The type of the snapshot tree only matters if `om_snapshot_tree_oid` is not zero.
 - Mappings are sorted by object identifier, then by transaction identifier, and no key appears twice.
 - `ov_size` is smaller than 1 MiB, and the range that starts at `ov_paddr` is inside the container.
 - `ov_flags` contains no unknown bits.
@@ -101,7 +94,7 @@ These rules apply to the [object map](/post/2022/12/12/APFS-OMAP) of the contain
 
 ## B-Trees
 
-All of the rules in this section apply to every tree. The structures are described in the post on [B-Trees](/post/2022/12/08/APFS-BTrees).
+These rules apply to the trees of the free queues and object maps, and to the extent reference, snapshot metadata, document identifier, and [file system](/post/2022/12/15/APFS-FSTrees) trees of each volume. The nodes of an encrypted file system tree have to be decrypted first. The structures are described in the post on [B-Trees](/post/2022/12/08/APFS-BTrees).
 
 **The tree**
 
@@ -123,13 +116,13 @@ All of the rules in this section apply to every tree. The structures are describ
 - Each entry of a free list is at least 4 bytes long, because it has to hold the link to the next one. The entries together are not longer than the `len` of the list.
 - Entries with a value offset of `0xFFFF` or `0xFFFE` have no value in the node.
 
-The checker applies these rules to the free queues, to the object maps, and to the extent reference, snapshot metadata, and document identifier trees of each volume. It also checks the [file system tree](/post/2022/12/15/APFS-FSTrees), but only on volumes that are not encrypted. It does not look at what the records of a volume mean. It will not notice, for example, a directory entry without an inode.
+None of these rules say anything about what the records of a volume mean. A directory entry without an inode, for example, does not violate any of them.
 
 ## Forensic Considerations
 
 - The Fletcher-64 checksum of an object only shows that the object was written completely. Anyone who edits a container can calculate a new checksum. The relations between objects take more work to preserve. Someone who marks a single block as free, for example, also has to change the free count of its chunk and the total in the space manager.
 - A violation is not proof of tampering. Bugs, failing hardware, and third-party tools can cause them too. Check whether older checkpoints have the same problem to find out when it appeared.
-- A larger transaction identifier than that of the space manager is a sign that data from different points in time was mixed, for example because the image was taken while the volume was in use.
+- An object with a larger transaction identifier than that of the space manager, or an address where something else is stored, is a sign that data from different points in time was mixed, for example because the image was taken while the volume was in use. Check the CIBs and chunk bitmaps first, because the blocks of the internal pool are reused quickly. In an image that I put together from two states of the same container, the address of the CIB no longer held a CIB, while the object maps and the volume's trees were still intact.
 - A parser that recovers data from damaged containers should not insist on these rules. It should record which ones were violated, so that the examiner knows how far the results can be trusted.
 - The same rules show where to look for deleted records. Any part of a B-Tree node that does not belong to the header, the table of contents, a key, a value, or `btree_info_t` is unused and may contain old data.
 
