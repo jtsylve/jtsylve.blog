@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 11
 categories: [file-systems, apfs]
 tags: [apfs, efi, boot]
-last_modified_at: 2026-12-22
+last_modified_at: 2026-12-23
 ---
 
 APFS containers can include an embedded EFI driver that allows UEFI firmware to boot from APFS partitions without requiring a built-in APFS driver. This post covers the `nx_efi_jumpstart_t` structure and the boot procedure that uses it.
@@ -14,7 +14,7 @@ APFS containers can include an embedded EFI driver that allows UEFI firmware to 
 
 The EFI jumpstart mechanism is intentionally simple. The driver can be located by reading a few data structures starting from physical block zero, without any B-Tree traversal or complex APFS parsing. This minimal dependency means that UEFI firmware (or virtualization software) can load the APFS driver with only basic block-read capability.
 
-The `nx_efi_jumpstart` field of the [NX Superblock](/post/2022/12/06/APFS-NX-Superblock) stores the physical block address of the jumpstart structure. A value of zero means that the container has no embedded driver. The kernel APFS driver does not need the jumpstart to mount volumes, but in macOS 26 it is the component that embeds, replaces, or removes the EFI driver when a system tool asks for it. It also moves the jumpstart and the driver to other blocks when a container is shrunk. The macOS 27.2 driver no longer contains this code and leaves an existing jumpstart alone.
+The `nx_efi_jumpstart` field of the [NX Superblock](/post/2022/12/06/APFS-NX-Superblock) stores the physical block address of the jumpstart structure. A value of zero means that the container has no embedded driver. The kernel APFS driver does not need the jumpstart to mount volumes, but in macOS 26 it is the component that embeds, replaces, or removes the EFI driver when a system tool asks for it. It also moves the jumpstart and the driver to other blocks when a container is shrunk. The macOS 27.2 driver no longer contains this code and leaves an existing jumpstart alone. The matching functions of the private `APFS.framework` (`APFSContainerEFIEmbed` and `APFSContainerEFIGetVersion`) still exist in macOS 27.3.1, but they only return an error ("not supported").
 
 ## Boot Procedure
 

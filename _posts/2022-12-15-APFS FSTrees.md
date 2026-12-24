@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 14
 categories: [file-systems, apfs]
 tags: [apfs, fstrees, volumes]
-last_modified_at: 2026-12-22
+last_modified_at: 2026-12-23
 ---
 
 Each APFS volume has a logical file system stored on disk as a collection of File System Objects. Unlike other [APFS Objects](/post/2022/12/01/Anatomy-of-an-APFS-Object), File System Objects consist of one or more File System Records, which are stored in the volume’s File System Tree (FS-Tree). Each record stores specific information about a file or directory. Analyzing each record and associating them with other records with the same identifier gives a complete picture of the file system entry. This post will discuss how these records are organized in the volume's FS-Tree.
@@ -89,6 +89,8 @@ Subtype | Description
 17 | [Tombstone](/post/2026/12/22/APFS-Purgeable-Files) records for files that were purged while the volume was not mounted and whose inode and directory entry have not been removed yet
 18 | [Expanded directory statistics](/post/2022/12/16/APFS-Inode-and-Directory-Records)
 19 | [Clone mapping records](/post/2026/06/09/APFS-Clonegroups) for file cloning
+
+The table of record names in the private `APFS.framework` of macOS 27.3.1 has one more entry, `userquota` with subtype 20. The driver of the same version does not handle such records, so treat this value as reserved.
 
 All expanded keys begin with the same 12 bytes. Any fields that follow are packed, with no alignment padding.
 

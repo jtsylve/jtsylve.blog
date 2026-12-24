@@ -87,3 +87,9 @@
           title: "File Attribution Tags"
         - part: 29
           title: "Speculative Telemetry"
+    - title: "Consistency and Replication"
+      parts:
+        - part: 30
+          title: "Container Consistency"
+        - part: 31
+          title: "Snapshot Delta Streams"

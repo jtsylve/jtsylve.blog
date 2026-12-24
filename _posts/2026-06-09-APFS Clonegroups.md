@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 19
 categories: [file-systems, apfs]
 tags: [apfs, clonegroups, copy-on-write]
-last_modified_at: 2026-12-22
+last_modified_at: 2026-12-23
 ---
 
 In our [post on Data Streams](/post/2022/12/19/APFS-Data-Streams), we discussed how APFS implements file cloning through shared extents and reference counting. While `j_phys_ext_val_t` reference counts and `j_dstream_id_val_t` track sharing at the extent level, APFS also maintains a higher-level grouping mechanism called _clonegroups_ that tracks which inodes share physical data. This post covers the clonegroup tree and its role in managing cloned files.
@@ -58,7 +58,7 @@ typedef struct clonegroup_val {
 } clonegroup_val_t;
 ```
 - `physical_size`: The physical size in bytes of the member's data when the record was last written (sparse ranges excluded; for compressed files, the size of the compressed data). It is recorded for full and partial clones alike, so check the flag before using it as an amount of shared data.
-- `flags`: Bit 4 (`CLONEGROUP_FLAG_FULL_CLONE`) indicates that this inode's whole data stream is shared with another member. Bits 0-3 encode the urgency of [purgeable files](/post/2026/12/22/APFS-Purgeable-Files).
+- `flags`: Bit 4 (`CLONEGROUP_FLAG_FULL_CLONE`) indicates that this inode's whole data stream is shared with another member. Bits 0-3 hold the urgency of a [purgeable file](/post/2026/12/22/APFS-Purgeable-Files): bit 0 is low (purge flag `0x200`), bit 1 is medium (`0x400`), bit 2 is high (`0x800`), and bit 3 is the highest level (`0x8000`).
 - `xfields`: Optional extended fields (same format as inode extended fields, but with their own type numbers). Type 1 is a copy of the inode's directory statistics key and type 2 is a copy of its [attribution tag](/post/2026/12/22/APFS-Attribution-Tags) hash; both are 8 bytes long.
 
 ### Cookie Records (record_type = 2)

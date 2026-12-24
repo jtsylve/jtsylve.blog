@@ -5,6 +5,7 @@ series: "APFS Internals"
 series_part: 27
 categories: [file-systems, apfs]
 tags: [apfs, purgeable, dataless]
+last_modified_at: 2026-12-23
 ---
 
 macOS reports some of the used space on a volume as _purgeable_: space that the system can take back without asking. Part of it belongs to ordinary files that have been marked as safe to delete, such as caches and local copies of cloud documents. APFS keeps an index of these files on disk, ordered by when they were last used. This post covers that index, what happens to a file when it is purged, and the traces that are left behind.
@@ -81,10 +82,10 @@ Flag | Description
 0x00000100 | Remove only the file's contents and leave a dataless file behind
 0x00000200 | Low urgency: purge this file first. This is the default if no urgency is given.
 0x00000400 | Medium urgency
-0x00000800 | High urgency: purge this file only when space is badly needed
+0x00000800 | High urgency
 0x00001000 | Ignore this record because the file has more than one hard link
 0x00004000 | Other files share this file's data stream
-0x00008000 | Belongs to the urgency bits; its exact meaning is unknown
+0x00008000 | Highest urgency: purge this file last (Apple's name for this level is not known)
 0x00080000 | The record has a start time (extended field 2)
 0x00100000 | The file is compressed
 0x00800000 | The file has an [attribution tag](/post/2026/12/22/APFS-Attribution-Tags)
@@ -105,14 +106,17 @@ Writing to a purgeable file or truncating it ends its purgeable state: the inode
 
 ## How Files Are Selected
 
-A purge request names an urgency, and usually an amount of space to free:
+A purge request usually names an urgency and an amount of space to free. The urgency decides which files qualify:
 
 {: style="margin-left: 0"}
 Request | Files that qualify
 --------|-------------------
 Low | Low urgency files that were not used for 14 days
 Medium | Low and medium urgency files that were not used for 5 days
-High | All purgeable files, regardless of age
+High | Low, medium, and high urgency files, regardless of age
+_none_ | All purgeable files, regardless of age
+
+Files that are marked only with the highest urgency (`0x8000`) do not qualify for any of the three named requests. (An earlier version of this post stated that a request with high urgency selects all purgeable files.)
 
 If that does not free enough space, APFS repeats the search with shorter ages, and finally with none. It also shortens them while a purge is running if the volume gets closer to being full.
 

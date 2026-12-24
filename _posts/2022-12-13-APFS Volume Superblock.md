@@ -5,7 +5,7 @@ series: "APFS Internals"
 series_part: 13
 categories: [file-systems, apfs]
 tags: [apfs, volumes, superblock]
-last_modified_at: 2026-12-22
+last_modified_at: 2026-12-23
 ---
 
 The _Volume Superblock_ is a data structure containing key information about an individual APFS volume. This post covers locating the Volume Superblock on disk and describes the on-disk format’s fields.
@@ -182,7 +182,7 @@ APFS_INCOMPAT_CASE_INSENSITIVE | 0x00000001 | Filenames on this volume are case 
 APFS_INCOMPAT_DATALESS_SNAPS | 0x00000002 | At least one dataless snapshot exists for this volume
 APFS_INCOMPAT_ENC_ROLLED | 0x00000004 | This volume's encryption keys have been rolled (rotated)
 APFS_INCOMPAT_NORMALIZATION_INSENSITIVE | 0x00000008 | Filenames on this volume use normalization-insensitive comparison
-APFS_INCOMPAT_INCOMPLETE_RESTORE | 0x00000010 | A volume restore did not complete (volume cannot be mounted)
+APFS_INCOMPAT_INCOMPLETE_RESTORE | 0x00000010 | A [volume restore](/post/2026/12/23/APFS-Snapshot-Delta-Streams) did not complete. The volume cannot be mounted, and the driver deletes it the next time that it opens the container for writing
 APFS_INCOMPAT_SEALED_VOLUME | 0x00000020 | The volume is sealed and cannot be modified unless the seal is broken
 APFS_INCOMPAT_PFK_UPGRADE_ROTATION | 0x00000040 | The volume supports per-file key upgrade/rotation (has a PFKUR tree)
 APFS_INCOMPAT_ALLOCATED_UNWRITTEN | 0x00000080 | The volume supports allocated-but-unwritten file extents
