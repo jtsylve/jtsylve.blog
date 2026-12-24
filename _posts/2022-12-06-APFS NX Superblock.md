@@ -88,7 +88,7 @@ typedef struct nx_superblock {
 - `nx_block_count`: The total number of blocks in the container
 - `nx_features`: A bit-field of optional features supported by the container
 - `nx_readonly_compatible_features`: A bit-field of optional _read-only_ features supported by the container
-- `nx_incompatible_features`: A bit-field of backwards-incompatible features that are in use. `0x2` (APFS version 2) is set on current containers, and `0x100` marks a Fusion container. Recent versions of the macOS driver refuse to mount a container with any bit other than `0x2` set, including Fusion containers.
+- `nx_incompatible_features`: A bit-field of backwards-incompatible features that are in use. `0x2` (APFS version 2) is set on current containers, and `0x100` marks a [Fusion container](/post/2022/12/29/APFS-Fusion-Containers). Recent versions of the macOS driver refuse to mount a container with any bit other than `0x2` set, including Fusion containers.
 - `nx_uuid`: The universally unique identifier of the container
 - `nx_next_oid`: The next object identifier that will be used by a new _virtual_ or _ephemeral_ object
 - `nx_next_xid`: The next transaction identifier that will be used
@@ -112,7 +112,7 @@ typedef struct nx_superblock {
 - `nx_blocked_out_prange`: A physical range of blocks where space will not be allocated (used when shrinking a partition)
 - `nx_evict_mapping_tree_oid`: The physical object identifier of a tree used to keep track of objects that must be moved out of blocked-out storage. (used when shrinking a partition)
 - `nx_flags`: Miscellaneous container flags. `0x2` marks a cleanly unmounted container (recent drivers honor this flag but do not set it), and `0x4` (`NX_CRYPTO_SW`) indicates that software encryption is used
-- `nx_efi_jumpstart`: The physical block address of the EFI boot information object, or zero if the container has no embedded EFI driver
+- `nx_efi_jumpstart`: The physical block address of the [EFI boot information object](/post/2026/06/04/APFS-EFI-Jumpstart), or zero if the container has no embedded EFI driver
 - `nx_fusion_uuid`: The universally unique identifier of the container's Fusion set, or zero for non-Fusion containers
 - `nx_keylocker`: The location of the container's keybag.
 - `nx_ephemeral_info`: An array of fields used in the management of ephemeral data
@@ -154,7 +154,7 @@ If bit 31 is clear, the descriptor area consists of only a single range of conti
 
 Things are a bit more complicated if bit 31 of `nx_xp_desc_blocks` is set.  The descriptor area is stored non-contiguously and we'll need to scan multiple ranges.  Rather than a starting block, `nx_xp_desc_base` holds the physical object identifier of a _B-Tree_ (a metadata fragmented extent list tree) that describes the ranges.  
 
-_We will discuss B-Trees, and how to parse them later this week, but for now it is only necessary to understand that B-Trees in APFS are essentially just ordered key/value stores._  
+_We will discuss [B-Trees](/post/2022/12/08/APFS-BTrees), and how to parse them, later in this series, but for now it is only necessary to understand that B-Trees in APFS are essentially just ordered key/value stores._  
 
 This particular B-Tree maps `uint64_t` logical starting offsets inside the checkpoint descriptor area to `prange_t` physical block ranges.  Enumerating through the entries in this B-Tree allows us to identify the order and location of each range of blocks in the checkpoint descriptor area.
 

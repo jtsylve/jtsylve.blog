@@ -165,7 +165,7 @@ As previously mentioned, when object types are indicated in object headers and o
 #define OBJ_NONPERSISTENT 0x08000000
 ```
 
-The two _most-significant_ bits are used to denote the _kind_ of APFS object: virtual, ephemeral, or physical.  All APFS objects fit into one of these three categories.  The difference between these will be the subject of tomorrow's post.
+The two _most-significant_ bits are used to denote the _kind_ of APFS object: virtual, ephemeral, or physical.  All APFS objects fit into one of these three categories.  The difference between these will be the subject of the [next post](/post/2022/12/02/Kinds-of-APFS-Objects).
 
 If the `OBJ_NOHEADER` flag is set, then the object type in question does not start with an `obj_phys_t` header.  These types of objects are rare, and so far I've only seen it used for _space manager bitmap_ objects.  Note that these objects are different than the _headerless_ objects that are used in sealed volumes, which we will discuss in a future post.
 

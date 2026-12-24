@@ -16,7 +16,7 @@ _Physical Objects_ are objects that are always stored at a fixed location on dis
 
 Locating a physical object on disk via its _object identifier_ (`oid`) is trivial, because its `oid` will always be the same as its starting block number.  APFS block numbers are zero-indexed; therefore, we can locate a physical object on disk by multiplying its `oid` by the block size of the container.  For example, if we have an APFS container that is configured with a 0x1000 byte (4 KiB) block size, the physical object with `oid` 5 will be located at byte offset 0x5000 of the physical storage media.
 
-_NOTE: These calculations can be slightly more complicated when dealing with Fusion Containers, but we'll discuss those details in a future post._
+_NOTE: These calculations can be slightly more complicated when dealing with Fusion Containers, but we'll discuss those details in the post on [Fusion Containers](/post/2022/12/29/APFS-Fusion-Containers)._
 
 Because physical objects use direct addressing, there can only ever be one version of these objects on disk.  If a physical object is copied, an entirely new physical object will be created with a different `oid`.  Once an APFS object is no longer being referenced by any other object, its underlying storage blocks are subject to reuse.  If they are ever reused by another physical object, the newer object will have the same `oid`, but can be differentiated from the original object given that it will have a higher _transaction identifier_ (`xid`).
 

@@ -84,7 +84,7 @@ Name | Value | Description
 -----|-------|------------
 SFQ_IP | 0 | Internal pool free queue
 SFQ_MAIN | 1 | Main device free queue
-SFQ_TIER2 | 2 | Tier-2 (HDD on Fusion) device free queue
+SFQ_TIER2 | 2 | Tier-2 (HDD on [Fusion](/post/2022/12/29/APFS-Fusion-Containers)) device free queue
 
 ```cpp
 typedef struct spaceman_free_queue {
@@ -251,6 +251,7 @@ The Space Manager is particularly valuable for forensic analysis:
 - **Allocation bitmaps** reveal which blocks are currently in use versus free, which can be cross-referenced against file extent records to find orphaned data.
 - **Chunk info transaction identifiers** (`ci_xid`) indicate when each chunk's allocation state last changed, providing a coarse timeline of write activity across the disk. Resizing the container rebuilds this information, so no value is older than the last resize.
 - **Allocation zones** show which chunks recently received small (one to four block) data allocations. The previous boundaries extend that history by up to seven chunks per size.
+- **Derived values**, such as the free counts, can be compared with each other to find damage or changes that were not made by APFS. The post on [Container Consistency](/post/2026/12/23/APFS-Container-Consistency) lists these relations.
 
 ## Conclusion
 

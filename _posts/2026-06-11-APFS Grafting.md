@@ -20,12 +20,12 @@ The kernel builds a _blockmap LUT_ (lookup table) that maps logical block addres
 
 - Maximum 65,471 grafts per volume in macOS 27 (255 in macOS 26)
 - The graft file must be a regular file with nonzero size
-- The graft file must not have hard links (`nlink` must be less than 2)
-- The graft file must not be compressed
+- The graft file must not have [hard links](/post/2026/06/05/APFS-Siblings) (`nlink` must be less than 2)
+- The graft file must not be [compressed](/post/2026/06/08/APFS-DECMPFS)
 - Grafts cannot be nested: the graft file must not reside inside another graft
 - The graft directory must be an existing, non-deleted directory that is not already a graft point
 - The host volume must not itself be a graft
-- On hardware-encrypted volumes, the file must use protection class C or D and must never have been cloned
+- On hardware-encrypted volumes, the file must use [protection class](/post/2022/12/21/APFS-Keybags) C or D and must never have been cloned
 - Volumes encrypted in software cannot graft, whether or not an encryption change is in progress. In containers without hardware encryption, an unencrypted Data volume cannot graft either.
 
 ## Graft Extended Attributes
@@ -102,7 +102,7 @@ The ungraft ioctl supports flags for ungrafting all grafts on a volume (bit 0) a
 - A `graft-vol-uuid` that differs from the UUID of the volume it is found on shows that the attributes were written while the file belonged to a volume with a different UUID.
 - The absence of the attributes does not prove that a file was never grafted: grafts on a volume that is mounted read-only leave no trace on it unless the volume is remounted read-write while they are active.
 - The reserved J-object ID range translates between the two sets of inode numbers. The inode number that applications see for a grafted file is `graft-jobj-id-base` plus the inode number inside of the image; the image's root directory (inode 2) appears with the inode number of the graft directory itself. The length of the range is the value of `apfs_next_obj_id` in the image's volume superblock at graft time.
-- On sealed system volumes, grafts (Cryptexes) provide the mechanism for Rapid Security Responses: security patches can be applied without modifying the sealed system volume itself.
+- On [sealed system volumes](/post/2022/12/20/APFS-Sealed-Volumes), grafts (Cryptexes) provide the mechanism for Rapid Security Responses: security patches can be applied without modifying the sealed system volume itself.
 - The blockmap LUT is memory-only; it is not persisted on disk. Forensic analysis of grafted content requires parsing the graft image file's extents to reconstruct the logical-to-physical mapping.
 
 ## Conclusion

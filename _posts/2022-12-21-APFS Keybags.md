@@ -136,7 +136,7 @@ Each encrypted volume has its own keybag that stores the wrapped `KEKs` needed t
 
 #### Volume Unlock Records
 
-In the context of Volume Keybags, Volume Unlock Records store [DER encoded](https://en.wikipedia.org/wiki/X.690#DER_encoding) information about wrapped `KEKs`.  The `ke_tag` value is always `KB_TAG_VOLUME_UNLOCK_RECORDS` and the `ke_uuid` is either a cryptographic user's UUID or a hardcoded value to denote a recovery key.  We will discuss more about the wrapped keys that are found in the `ke_keydata` field in tomorrow's post.
+In the context of Volume Keybags, Volume Unlock Records store [DER encoded](https://en.wikipedia.org/wiki/X.690#DER_encoding) information about wrapped `KEKs`.  The `ke_tag` value is always `KB_TAG_VOLUME_UNLOCK_RECORDS` and the `ke_uuid` is either a cryptographic user's UUID or a hardcoded value to denote a recovery key.  We will discuss more about the wrapped keys that are found in the `ke_keydata` field in the [next post](/post/2022/12/22/APFS-Wrapped-Keys).
 
 **Recovery Key UUIDs**
 
