@@ -6,7 +6,7 @@ permalink: /apfs/
 
 A deep dive into the Apple File System. The series began as the
 [2022 APFS Advent Challenge](/post/2022/11/27/APFS-Advent-Challenge-2022) and has
-since grown into a 31-part reference covering the container layer, B-Trees,
+since grown into a {% include series-total.html series="APFS Internals" %}-part reference covering the container layer, B-Trees,
 volumes and files, snapshots, sealed volumes, encryption, purgeable space,
 consistency checks, and snapshot replication.
 The original posts have been [revised and kept up to

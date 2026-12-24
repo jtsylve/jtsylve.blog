@@ -1,0 +1,5 @@
+{%- comment -%} Number of parts in a series, from _data/series.yml. Usage: {% raw %}{% include series-total.html series="APFS Internals" %}{% endraw %} {%- endcomment -%}
+{%- assign series_total_outline = site.data.series | where: "name", include.series | first -%}
+{%- assign series_total = 0 -%}
+{%- for section in series_total_outline.sections -%}{%- assign series_total = series_total | plus: section.parts.size -%}{%- endfor -%}
+{{- series_total -}}

@@ -33,7 +33,7 @@ The original run also left real gaps. Some of the container's internal machinery
 - **Volume Grafting**: overlaying volumes for system updates
 - **Speculative Telemetry**: tracking speculatively downloaded content
 
-That brings the series to 27 parts spanning the container layer, B-Trees, the volume and file-system layer, integrity and encryption, and APFS's more advanced features.
+With these and the parts that were added since, the series now has {% include series-total.html series="APFS Internals" %} parts spanning the container layer, B-Trees, the volume and file-system layer, integrity and encryption, and APFS's more advanced features.
 
 ## Read the series
 
